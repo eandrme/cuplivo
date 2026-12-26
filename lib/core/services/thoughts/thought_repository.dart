@@ -123,6 +123,29 @@ class ThoughtRepository {
     return open;
   }
 
+  /// Open thoughts that share at least one token with [content], best match
+  /// first. Used as candidates for the model-assisted merge before adding a
+  /// new thought; an empty result means no LLM call is needed.
+  Future<List<ThoughtEntry>> similarOpen({
+    required String assistantId,
+    required String content,
+    int limit = 5,
+  }) async {
+    final open = await openForAssistant(assistantId);
+    final base = _tokens(content);
+    final scored = <({double score, ThoughtEntry entry})>[];
+    for (final entry in open) {
+      final score = _score(base, _tokens(entry.content));
+      if (score > 0) scored.add((score: score, entry: entry));
+    }
+    scored.sort((a, b) {
+      final byScore = b.score.compareTo(a.score);
+      if (byScore != 0) return byScore;
+      return b.entry.updatedAt.compareTo(a.entry.updatedAt);
+    });
+    return [for (final item in scored.take(limit)) item.entry];
+  }
+
   Future<ThoughtEntry?> get(String id, String assistantId) async {
     final row = await store.get(kind, id);
     if (row == null || row.ownerId != assistantId) return null;
@@ -359,12 +382,12 @@ class ThoughtRepository {
   }
 
   /// Makes sure a free session has a pocket: keeps an existing valid pocket,
-  /// otherwise picks up to two earliest-due open thoughts. Returns the pocket
-  /// so it can be injected into the startup prompt.
+  /// otherwise picks up to [pocketLimit] earliest-due open thoughts. Returns the
+  /// pocket so it can be injected into the startup prompt.
   Future<List<ThoughtEntry>> ensurePocket(String assistantId) async {
     final existing = await pocketFor(assistantId);
     if (existing.isNotEmpty) return existing;
-    final open = await openForAssistant(assistantId, limit: 2);
+    final open = await openForAssistant(assistantId, limit: pocketLimit);
     await state.writePocket(assistantId, [for (final t in open) t.id]);
     return open;
   }

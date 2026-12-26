@@ -27,17 +27,22 @@ import '../../../core/services/chat/context_compression_service.dart';
 import '../../../core/providers/assistant_provider.dart';
 import '../../../core/providers/group_chat_provider.dart';
 import '../../../core/providers/settings_provider.dart';
+import '../../../core/providers/mcp_provider.dart';
 import '../../../core/providers/user_provider.dart';
 import '../../../core/database/business_preferences.dart';
 import '../../../core/services/api/chat_api_service.dart';
 import '../../../core/services/chat/chat_service.dart';
+import '../../../core/services/conversation_tool_permissions.dart';
 import '../../../core/services/instruction_injection_store.dart';
 import '../../../core/services/memory_store.dart';
 import '../../../core/services/logging/flutter_logger.dart';
 import '../../../core/services/model_spec/model_spec_resolver.dart';
+import '../../../core/services/mcp/mcp_tool_service.dart';
 import '../../../core/services/memory/memory_pipeline.dart';
+import '../../../core/models/tool_permission_mode.dart';
 import '../../../core/providers/memory_provider_v2.dart';
 import '../../../core/services/thoughts/thought_repository.dart';
+import '../services/built_in_tool_names.dart';
 import '../../../core/services/thoughts/tide_state_store.dart';
 import '../../../core/services/tide/tide_free_time_service.dart';
 import '../../../core/services/memory/memory_prompts.dart';
@@ -682,6 +687,7 @@ class HomeViewModel extends ChangeNotifier {
     settings: _contextProvider.read<SettingsProvider>(),
     memoryStore: MemoryStore(_contextProvider.read<BusinessPreferences>()),
     memoryContextBuilder: _tideMemoryContext,
+    freeTimeContextBuilder: _tideFreeDigestContext,
     instructionInjectionStore: InstructionInjectionStore(
       _contextProvider.read<BusinessPreferences>(),
     ),
@@ -800,6 +806,183 @@ class HomeViewModel extends ChangeNotifier {
     return snapshot?.prefix ?? '';
   }
 
+  /// The latest free-time tool/note digest, injected into care letters as
+  /// context only. The letter model decides whether to mention any of it.
+  Future<String> _tideFreeDigestContext(Assistant assistant) async {
+    if (!_contextProvider.mounted) return '';
+    try {
+      return _contextProvider.read<TideStateStore>().readDigest(assistant.id);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// Delivers a message the free-time model explicitly chose to send. This is
+  /// the same durable-message + notification path as "Ta的来信", and it clears
+  /// a pending care time so the user does not get two letters back to back.
+  Future<void> _sendTideProactiveMessage({
+    required Assistant assistant,
+    required Conversation conversation,
+    required String text,
+    String? reason,
+  }) async {
+    final current = _chatService.getConversation(conversation.id);
+    if (current == null || current.assistantId != assistant.id) {
+      throw StateError('conversation_changed');
+    }
+    final settings = _contextProvider.read<SettingsProvider>();
+    final resolved = resolveChatModel(
+      settings,
+      conversation: current,
+      assistant: assistant,
+    );
+    final providerKey = resolved.providerKey;
+    final modelId = resolved.modelId;
+    if (providerKey == null || modelId == null) {
+      throw StateError('no_model');
+    }
+
+    try {
+      await _chatService.updateConversationExtras(current.id, (extras) {
+        if (!extras.containsKey(Conversation.proactiveCareNextMessageAtKey)) {
+          return extras;
+        }
+        return {...extras}..remove(Conversation.proactiveCareNextMessageAtKey);
+      });
+    } catch (e) {
+      debugPrint('[TideFree] clearing pending care time failed: $e');
+    }
+
+    await _chatService.addMessage(
+      conversationId: current.id,
+      role: 'assistant',
+      content: text,
+      providerId: providerKey,
+      modelId: modelId,
+    );
+    await _refreshCurrentConversationAfterCare({current.id});
+
+    try {
+      final id = NotificationService.proactiveCareIdFor(current.id);
+      await NotificationService.showProactiveCareLetter(
+        id: id,
+        conversationId: current.id,
+        title: assistant.name,
+        body: text,
+        largeIconPath: await resolveProactiveCareNotificationIconPath(
+          assistant,
+          id,
+        ),
+      );
+    } catch (e, st) {
+      FlutterLogger.log(
+        '[TideFree] proactive notification failed: $e\n$st',
+        tag: 'HomeViewModel',
+      );
+    }
+  }
+
+  /// Exposes enabled MCP tools to a free-time session through the same
+  /// ToolHandlerService route snapshot the normal chat uses. Tools that need
+  /// interactive approval are skipped unless the conversation is full access,
+  /// so a background session can never silently prompt or bypass a guard.
+  Future<TideExternalTools?> _tideExternalTools({
+    required Assistant assistant,
+    required Conversation conversation,
+    required String providerKey,
+    required String modelId,
+    required ProviderConfig config,
+  }) async {
+    if (!_contextProvider.mounted) return null;
+    if (!ModelSpecResolver.instance.spec(config, modelId).supportsTool) {
+      return null;
+    }
+    final settings = _contextProvider.read<SettingsProvider>();
+    final mcpProvider = _contextProvider.read<McpProvider>();
+    final mcpToolService = _contextProvider.read<McpToolService>();
+    final assistantProvider = _contextProvider.read<AssistantProvider>();
+    final toolHandler = _generationController.toolHandlerService;
+    final permissions = ConversationToolPermissions.forChat(_chatService);
+
+    final routeSnapshot = await toolHandler.captureMcpToolRoutes(
+      assistant,
+      conversationId: conversation.id,
+      discoverWorkspaceTools: true,
+    );
+    final available = mcpToolService.listAvailableToolsForAssistant(
+      mcpProvider,
+      assistantProvider,
+      assistant.id,
+      conversation: conversation,
+      routeSnapshot: routeSnapshot,
+      reservedNames: BuiltInToolNames.all,
+    );
+    if (available.isEmpty) return null;
+
+    final fullAccess =
+        permissions.read(conversation.id)?.mode ==
+        ToolPermissionMode.fullAccess;
+    final allowed = <String>{};
+    for (final tool in available) {
+      if (TideFreeTimeService.localToolNames.contains(tool.name)) {
+        debugPrint(
+          '[TideFree] MCP tool shadows a local tool; skipped: ${tool.name}',
+        );
+        continue;
+      }
+      final needsApproval = mcpToolService.toolNeedsApprovalForAssistant(
+        mcpProvider,
+        assistantProvider,
+        conversation: conversation,
+        assistantId: assistant.id,
+        toolName: tool.name,
+        routeSnapshot: routeSnapshot,
+        reservedNames: BuiltInToolNames.all,
+      );
+      if (needsApproval && !fullAccess) {
+        debugPrint('[TideFree] MCP tool needs approval; skipped: ${tool.name}');
+        continue;
+      }
+      allowed.add(tool.name);
+    }
+    if (allowed.isEmpty) return null;
+
+    final definitions = toolHandler
+        .buildToolDefinitions(
+          settings,
+          assistant,
+          providerKey,
+          modelId,
+          false,
+          isToolModel: (p, m) => ModelSpecResolver.instance
+              .spec(settings.getProviderConfig(p), m)
+              .supportsTool,
+          mcpRouteSnapshot: routeSnapshot,
+          conversationId: conversation.id,
+        )
+        .where((definition) {
+          final function = definition['function'];
+          final name = function is Map ? function['name'] : null;
+          return name is String && allowed.contains(name);
+        })
+        .toList(growable: false);
+    if (definitions.isEmpty) return null;
+
+    final handler = toolHandler.buildToolCallHandler(
+      settings,
+      assistant,
+      conversationId: conversation.id,
+      mcpRouteSnapshot: routeSnapshot,
+      unattended: true,
+    );
+    if (handler == null) return null;
+    return TideExternalTools(
+      definitions: definitions,
+      names: allowed,
+      handler: handler,
+    );
+  }
+
   /// Starts the in-app free-time loop: an immediate catch-up, then one check a
   /// minute while the app is in the foreground. There is no native alarm for
   /// free time; if the app is closed, the next resume catches up once.
@@ -879,13 +1062,16 @@ class HomeViewModel extends ChangeNotifier {
         state: _contextProvider.read<TideStateStore>(),
         memoryContextBuilder: _tideMemoryContext,
         userNickname: () => _contextProvider.read<UserProvider>().name,
+        externalToolsBuilder: _tideExternalTools,
+        proactiveSender: _sendTideProactiveMessage,
       );
       final result = await service.maybeRun();
       if (result != null) {
         debugPrint(
           '[TideFree] ${result.assistantId} tools=${result.toolCalls} '
           'memories=${result.memoriesWritten} thoughts=${result.thoughtsWritten} '
-          'reviewed=${result.reviewed}'
+          'reviewed=${result.reviewed} merged=${result.thoughtsMerged} '
+          'skipped=${result.thoughtsSkipped} sent=${result.sentProactive}'
           '${result.error == null ? '' : ' error=${result.error}'}',
         );
       }

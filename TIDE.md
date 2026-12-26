@@ -30,7 +30,12 @@ at `v6.5.0` (GitHub only allows one fork of the Kelivo network per account, and
 ### Thoughts (念头)
 - Per-assistant `ThoughtEntry` stored in `extension_entity_rows` (`kind='thought'`,
   `owner_id=assistantId`), with open / resolved / shelved / dropped, dedupe (Jaccard ≥ 0.6),
-  an open limit of 30, 14→30-day shelving, low-arousal archiving, and a 3-item pocket.
+  an open limit of 30, 14→30-day shelving, low-arousal archiving, and a 3-item pocket
+  (auto-picks 3 by default).
+- Before a free-time `write_note` adds thoughts, thoughts that share tokens with existing
+  open ones go through a Cuplivo-memory-style `NEW / MERGE / SKIP` prompt; a merge updates
+  the existing thought's content instead of creating another. No extra call is made when
+  there is no token-overlap candidate.
 - Resolving a thought writes an assistant `experience` memory with source `thought`.
 - Settings → Memory → 念头 shows open/archived thoughts and the pocket for each assistant,
   lets the user add/close/restore thoughts, and has the free-time toggle.
@@ -41,8 +46,17 @@ at `v6.5.0` (GitHub only allows one fork of the Kelivo network per account, and
   globally, only while the app is alive; a resume catches up once. There is no native
   alarm/foreground service for free time.
 - Tools offered to the model: `thoughts`, `review_thought`, `choose_thoughts`,
-  `write_note`, `schedule_wake`. `write_note` stores assistant `experience` memories and
+  `write_note`, `schedule_wake`, `send_proactive`, plus the MCP tools enabled for the
+  conversation/assistant. `write_note` stores assistant `experience` memories and
   new thoughts; `schedule_wake` stores a per-assistant wake time.
+- `send_proactive` delivers one model-written message per free session through the same
+  durable-message + "Ta的来信" notification path (quiet hours 23:30–07:00 are refused and a
+  pending care time is cleared to avoid a double letter). MCP tools that need interactive
+  approval are hidden unless the conversation is in full-access mode, since free time
+  cannot ask.
+- Every free session stores a compact per-assistant activity digest (tool names, short
+  arguments/results, note results). "Ta的来信" injects it into the letter prompt as
+  optional background; whether the letter mentions it is the model's decision.
 - The "Ta的来信" (proactive care) flow keeps its existing native trigger/notification
   code, but its decision and letter prompts now receive the Tide memory snapshot
   (profile + memories + self memory + thoughts) instead of the old assistant memories.
@@ -53,8 +67,9 @@ at `v6.5.0` (GitHub only allows one fork of the Kelivo network per account, and
 - No FTS5/jieba: Cuplivo's CJK bigram tokenizer + normalized LIKE is enough at personal
   memory sizes.
 - No `evidence`, `supersedes`/lineage, recall counters, nightly V/A drift, legacy
-  compatibility aliases, fake feed tools, Tide's proactive-message state machine
-  (the existing care flow owns proactive messages), or Tide's A/W/C FREE state machine.
+  compatibility aliases, fake feed tools, or Tide's full proactive-message state machine
+  and A/W/C FREE state machine. Proactive messages remain owned by the care flow, with
+  free time able to send one explicit message per session.
 - Thoughts' UI labels currently use literal Chinese strings, not ARB entries.
 
 ## Known limitations

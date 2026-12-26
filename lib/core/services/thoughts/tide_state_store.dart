@@ -111,6 +111,23 @@ class TideStateStore {
 
   Future<void> clearWake(String assistantId) => delete(wakeKey(assistantId));
 
+  // —— Last free-time activity digest (per assistant) ——
+
+  static String digestKey(String assistantId) => 'digest:$assistantId';
+
+  Future<String> readDigest(String assistantId) async {
+    final data = await read(digestKey(assistantId));
+    return data['text'] is String ? data['text'] as String : '';
+  }
+
+  Future<void> writeDigest(String assistantId, String text) {
+    if (text.trim().isEmpty) return delete(digestKey(assistantId));
+    return write(digestKey(assistantId), {
+      'text': text,
+      'at': DateTime.now().toUtc().microsecondsSinceEpoch,
+    });
+  }
+
   // —— Daily maintenance marker (global) ——
 
   static const String settleDateKey = 'settleDate';

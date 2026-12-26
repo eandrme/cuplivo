@@ -9,6 +9,7 @@ import '../../models/thought_entry.dart';
 import '../../providers/assistant_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../../features/home/utils/model_display_helper.dart';
+import '../../../utils/mcp_structured_image.dart';
 import '../../../utils/utf16_safe_cut.dart';
 import '../api/chat_api_service.dart';
 import '../api/reasoning/reasoning_selection.dart';
@@ -16,6 +17,7 @@ import '../chat/chat_service.dart';
 import '../chat/prompt_transformer.dart';
 import '../memory/memory_repository.dart';
 import '../proactive_care_message_flow.dart';
+import '../thoughts/thought_prompts.dart';
 import '../thoughts/thought_repository.dart';
 import '../thoughts/tide_state_store.dart';
 
@@ -32,6 +34,49 @@ typedef TideFreeTimeSend =
       String? conversationId,
     });
 
+typedef TideFreeTimeTextSend =
+    Future<String> Function({
+      required ProviderConfig config,
+      required String modelId,
+      required String prompt,
+      required Assistant assistant,
+      required SettingsProvider settings,
+      String? requestId,
+      String? conversationId,
+    });
+
+/// Tools borrowed from the normal chat tool stack (currently MCP) for one
+/// free-time session. HomeViewModel builds this without exposing BuildContext
+/// to the service.
+class TideExternalTools {
+  const TideExternalTools({
+    required this.definitions,
+    required this.names,
+    required this.handler,
+  });
+
+  final List<Map<String, dynamic>> definitions;
+  final Set<String> names;
+  final ToolCallHandler handler;
+}
+
+typedef TideExternalToolsBuilder =
+    Future<TideExternalTools?> Function({
+      required Assistant assistant,
+      required Conversation conversation,
+      required String providerKey,
+      required String modelId,
+      required ProviderConfig config,
+    });
+
+typedef TideProactiveMessageSender =
+    Future<void> Function({
+      required Assistant assistant,
+      required Conversation conversation,
+      required String text,
+      String? reason,
+    });
+
 class TideFreeTimeResult {
   const TideFreeTimeResult({
     required this.assistantId,
@@ -42,6 +87,9 @@ class TideFreeTimeResult {
     required this.reviewed,
     required this.wokeAt,
     this.error,
+    this.sentProactive = false,
+    this.thoughtsMerged = 0,
+    this.thoughtsSkipped = 0,
   });
 
   final String assistantId;
@@ -52,9 +100,16 @@ class TideFreeTimeResult {
   final int reviewed;
   final DateTime? wokeAt;
   final String? error;
+  final bool sentProactive;
+  final int thoughtsMerged;
+  final int thoughtsSkipped;
 
   bool get wroteAnything =>
-      memoriesWritten > 0 || thoughtsWritten > 0 || reviewed > 0;
+      memoriesWritten > 0 ||
+      thoughtsWritten > 0 ||
+      thoughtsMerged > 0 ||
+      reviewed > 0 ||
+      sentProactive;
 }
 
 class _TideFreeStop implements Exception {
@@ -62,11 +117,12 @@ class _TideFreeStop implements Exception {
   final String reason;
 }
 
-/// App-local free time: one bounded, silent tool loop per idle period or due
-/// self-wake. It never sends a user-visible message; it can review thoughts,
-/// write self memories and new thoughts, choose the next pocket and schedule
-/// its own next wake. This is the mobile-friendly replacement for Tide's
-/// backend FREE state machine (no A/W/C triggers, no 30-minute worker).
+/// App-local free time: one bounded tool loop per idle period or due self-wake.
+/// It can review thoughts, write self memories and new thoughts, choose the
+/// next pocket, use enabled MCP tools, explicitly send one proactive message
+/// (quiet hours blocked) and schedule its own next wake. This is the
+/// mobile-friendly replacement for Tide's backend FREE state machine (no A/W/C
+/// triggers, no 30-minute worker).
 class TideFreeTimeService {
   TideFreeTimeService({
     required this.chatService,
@@ -78,9 +134,24 @@ class TideFreeTimeService {
     required this.memoryContextBuilder,
     required this.userNickname,
     TideFreeTimeSend? sender,
+    TideFreeTimeTextSend? textSender,
+    this.externalToolsBuilder,
+    this.proactiveSender,
     DateTime Function()? clock,
   }) : _sender = sender ?? _defaultSend,
+       _textSender = textSender ?? _defaultTextSend,
        _clock = clock ?? DateTime.now;
+
+  /// Names owned by the Tide runner. An MCP tool with one of these names is
+  /// skipped so a server can never shadow a local tool.
+  static const Set<String> localToolNames = {
+    'thoughts',
+    'review_thought',
+    'choose_thoughts',
+    'write_note',
+    'schedule_wake',
+    'send_proactive',
+  };
 
   static const Duration idleAfter = Duration(minutes: 30);
   static const int dailyMax = 3;
@@ -98,6 +169,9 @@ class TideFreeTimeService {
   final Future<String> Function(Assistant assistant) memoryContextBuilder;
   final String Function() userNickname;
   final TideFreeTimeSend _sender;
+  final TideFreeTimeTextSend _textSender;
+  final TideExternalToolsBuilder? externalToolsBuilder;
+  final TideProactiveMessageSender? proactiveSender;
   final DateTime Function() _clock;
 
   bool _running = false;
@@ -132,6 +206,38 @@ class TideFreeTimeService {
       requestId: requestId,
       conversationId: conversationId,
     );
+  }
+
+  static Future<String> _defaultTextSend({
+    required ProviderConfig config,
+    required String modelId,
+    required String prompt,
+    required Assistant assistant,
+    required SettingsProvider settings,
+    String? requestId,
+    String? conversationId,
+  }) async {
+    final result = await ChatApiService.generateMessage(
+      config: config,
+      modelId: modelId,
+      messages: [
+        {'role': 'user', 'content': prompt},
+      ],
+      reasoning: selectReasoningRequest(
+        settings: settings,
+        config: config,
+        modelId: modelId,
+        assistant: assistant,
+      ),
+      topP: assistant.topP,
+      maxTokens: assistant.maxTokens,
+      builtInToolMode: BuiltInToolMode.none,
+      textOnly: true,
+      skipImageParsing: true,
+      requestId: requestId,
+      conversationId: conversationId,
+    );
+    return result.text;
   }
 
   /// Attempts at most one free session. Returns null when it is not time yet,
@@ -254,6 +360,24 @@ class TideFreeTimeService {
     }
     final config = settings.getProviderConfig(providerKey);
 
+    final builder = externalToolsBuilder;
+    TideExternalTools? externalTools;
+    if (builder != null) {
+      try {
+        externalTools = await builder(
+          assistant: assistant,
+          conversation: conversation,
+          providerKey: providerKey,
+          modelId: modelId,
+          config: config,
+        ).timeout(const Duration(seconds: 20));
+      } catch (e) {
+        debugPrint('[TideFree] external tools unavailable: $e');
+      }
+    }
+    final hasExternalTools =
+        externalTools != null && externalTools.definitions.isNotEmpty;
+
     // Pocket: ensure, inject, then mark as seen before the request; the model
     // may choose the next pocket during the session.
     final pocket = await thoughts.ensurePocket(assistant.id);
@@ -263,16 +387,180 @@ class TideFreeTimeService {
       pocket: pocket,
       wakeReason: wakeReason,
       now: now,
+      hasExternalTools: hasExternalTools,
     );
     await thoughts.consumePocket(assistant.id);
 
+    final activity = <String>[];
     var toolCalls = 0;
     var memoriesWritten = 0;
     var thoughtsWritten = 0;
+    var thoughtsMerged = 0;
+    var thoughtsSkipped = 0;
     var reviewed = 0;
+    var sentProactive = false;
     DateTime? wokeAt;
     final started = _clock();
     final assistantId = assistant.id;
+
+    Future<String> mergeCall(String prompt, String requestId) => _textSender(
+      config: config,
+      modelId: modelId,
+      prompt: prompt,
+      assistant: assistant,
+      settings: settings,
+      requestId: requestId,
+      conversationId: conversation.id,
+    );
+
+    Future<Object?> handleLocalTool(
+      String name,
+      Map<String, dynamic> args,
+    ) async {
+      switch (name) {
+        case 'thoughts':
+          final limit = ((args['limit'] as num?)?.toInt() ?? 20).clamp(1, 50);
+          final open = await thoughts.openForAssistant(
+            assistantId,
+            limit: limit,
+          );
+          return jsonEncode({
+            'ok': true,
+            'thoughts': [
+              for (final t in open)
+                {
+                  'id': t.id,
+                  'content': t.content,
+                  'source': t.source,
+                  'due': t.nextReviewAt?.toIso8601String(),
+                },
+            ],
+          });
+        case 'review_thought':
+          final id = (args['thought_id'] ?? '').toString().trim();
+          final action = (args['action'] ?? '').toString().trim();
+          final target = switch (action) {
+            'resolved' => ThoughtStatus.resolved,
+            'shelved' => ThoughtStatus.shelved,
+            'dropped' => ThoughtStatus.dropped,
+            _ => null,
+          };
+          if (id.isEmpty || target == null) {
+            return jsonEncode({
+              'ok': false,
+              'error': '需要 thought_id 和 action (resolved/shelved/dropped)',
+            });
+          }
+          final updated = await thoughts.review(
+            id: id,
+            assistantId: assistantId,
+            target: target,
+            resolution: args['resolution']?.toString(),
+            reason: args['reason']?.toString(),
+          );
+          reviewed++;
+          return jsonEncode({
+            'ok': true,
+            'id': updated.id,
+            'status': ThoughtEntry.statusToString(updated.status),
+            if (updated.resolvedMemoryId != null)
+              'resolved_memory_id': updated.resolvedMemoryId,
+            if (updated.shelvedUntil != null)
+              'shelved_until': updated.shelvedUntil!.toIso8601String(),
+          });
+        case 'choose_thoughts':
+          final raw = args['thought_ids'];
+          if (raw is! List) {
+            return jsonEncode({'ok': false, 'error': 'thought_ids 必须是字符串数组'});
+          }
+          final ids = [for (final item in raw) item.toString()];
+          final chosen = await thoughts.setPocket(
+            assistantId: assistantId,
+            thoughtIds: ids,
+          );
+          return jsonEncode({
+            'ok': true,
+            'pocket': [
+              for (final t in chosen) {'id': t.id, 'content': t.content},
+            ],
+          });
+        case 'write_note':
+          final outcome = await _applyNote(
+            assistantId: assistantId,
+            args: args,
+            now: _clock().toUtc(),
+            mergeCall: mergeCall,
+          );
+          memoriesWritten += outcome.memories;
+          thoughtsWritten += outcome.thoughts;
+          thoughtsMerged += outcome.merged;
+          thoughtsSkipped += outcome.skipped;
+          return jsonEncode({
+            'ok': outcome.ok,
+            'memories': outcome.memories,
+            'thoughts': outcome.thoughts,
+            'thoughts_merged': outcome.merged,
+            'thoughts_skipped': outcome.skipped,
+            if (outcome.error != null) 'error': outcome.error,
+          });
+        case 'schedule_wake':
+          final rawAt = (args['wake_at'] ?? '').toString().trim();
+          final reason = (args['reason'] ?? '').toString().trim();
+          final parsed = DateTime.tryParse(rawAt);
+          if (parsed == null) {
+            return jsonEncode({'ok': false, 'error': 'wake_at 需要 ISO 8601 时间'});
+          }
+          final local = parsed.isUtc ? parsed.toLocal() : parsed;
+          final current = _clock();
+          if (!local.isAfter(current)) {
+            return jsonEncode({'ok': false, 'error': 'wake_at 必须是将来的时间'});
+          }
+          if (local.difference(current) > const Duration(days: 7)) {
+            return jsonEncode({'ok': false, 'error': '最多只能预约 7 天内'});
+          }
+          await state.writeWake(
+            assistantId,
+            at: local.toUtc(),
+            reason: reason.isEmpty ? null : reason,
+          );
+          wokeAt = local.toUtc();
+          return jsonEncode({'ok': true, 'wake_at': local.toIso8601String()});
+        case 'send_proactive':
+          if (sentProactive) {
+            return jsonEncode({'ok': false, 'error': '本次自由时间已经发过一条消息'});
+          }
+          final text = _messageText(args['text']?.toString() ?? '', 2000);
+          if (text.length < 2) {
+            return jsonEncode({'ok': false, 'error': 'text 不能为空'});
+          }
+          if (_isQuietHours(_clock())) {
+            return jsonEncode({
+              'ok': false,
+              'error':
+                  '现在是安静时段（23:30–07:00），不要发消息；可以写进记忆，或 schedule_wake 等到早上。',
+            });
+          }
+          final sender = proactiveSender;
+          if (sender == null) {
+            return jsonEncode({'ok': false, 'error': '主动消息当前不可用'});
+          }
+          final reason = (args['reason'] ?? '').toString().trim();
+          try {
+            await sender(
+              assistant: assistant,
+              conversation: conversation,
+              text: text,
+              reason: reason.isEmpty ? null : reason,
+            );
+            sentProactive = true;
+            return jsonEncode({'ok': true, 'sent': true});
+          } catch (e) {
+            return jsonEncode({'ok': false, 'error': '发送失败：$e'});
+          }
+        default:
+          return jsonEncode({'ok': false, 'error': '未知工具：$name'});
+      }
+    }
 
     Future<Object?> onToolCall(
       String name,
@@ -285,115 +573,20 @@ class TideFreeTimeService {
         throw const _TideFreeStop('budget');
       }
       try {
-        switch (name) {
-          case 'thoughts':
-            final limit = ((args['limit'] as num?)?.toInt() ?? 20).clamp(1, 50);
-            final open = await thoughts.openForAssistant(
-              assistantId,
-              limit: limit,
-            );
-            return jsonEncode({
-              'ok': true,
-              'thoughts': [
-                for (final t in open)
-                  {
-                    'id': t.id,
-                    'content': t.content,
-                    'source': t.source,
-                    'due': t.nextReviewAt?.toIso8601String(),
-                  },
-              ],
-            });
-          case 'review_thought':
-            final id = (args['thought_id'] ?? '').toString().trim();
-            final action = (args['action'] ?? '').toString().trim();
-            final target = switch (action) {
-              'resolved' => ThoughtStatus.resolved,
-              'shelved' => ThoughtStatus.shelved,
-              'dropped' => ThoughtStatus.dropped,
-              _ => null,
-            };
-            if (id.isEmpty || target == null) {
-              return jsonEncode({
-                'ok': false,
-                'error': '需要 thought_id 和 action (resolved/shelved/dropped)',
-              });
-            }
-            final updated = await thoughts.review(
-              id: id,
-              assistantId: assistantId,
-              target: target,
-              resolution: args['resolution']?.toString(),
-              reason: args['reason']?.toString(),
-            );
-            reviewed++;
-            return jsonEncode({
-              'ok': true,
-              'id': updated.id,
-              'status': ThoughtEntry.statusToString(updated.status),
-              if (updated.resolvedMemoryId != null)
-                'resolved_memory_id': updated.resolvedMemoryId,
-              if (updated.shelvedUntil != null)
-                'shelved_until': updated.shelvedUntil!.toIso8601String(),
-            });
-          case 'choose_thoughts':
-            final raw = args['thought_ids'];
-            if (raw is! List) {
-              return jsonEncode({'ok': false, 'error': 'thought_ids 必须是字符串数组'});
-            }
-            final ids = [for (final item in raw) item.toString()];
-            final chosen = await thoughts.setPocket(
-              assistantId: assistantId,
-              thoughtIds: ids,
-            );
-            return jsonEncode({
-              'ok': true,
-              'pocket': [
-                for (final t in chosen) {'id': t.id, 'content': t.content},
-              ],
-            });
-          case 'write_note':
-            final outcome = await _applyNote(
-              assistantId: assistantId,
-              args: args,
-              now: _clock().toUtc(),
-            );
-            memoriesWritten += outcome.memories;
-            thoughtsWritten += outcome.thoughts;
-            return jsonEncode({
-              'ok': outcome.ok,
-              'memories': outcome.memories,
-              'thoughts': outcome.thoughts,
-              if (outcome.error != null) 'error': outcome.error,
-            });
-          case 'schedule_wake':
-            final rawAt = (args['wake_at'] ?? '').toString().trim();
-            final reason = (args['reason'] ?? '').toString().trim();
-            final parsed = DateTime.tryParse(rawAt);
-            if (parsed == null) {
-              return jsonEncode({
-                'ok': false,
-                'error': 'wake_at 需要 ISO 8601 时间',
-              });
-            }
-            final local = parsed.isUtc ? parsed.toLocal() : parsed;
-            final current = _clock();
-            if (!local.isAfter(current)) {
-              return jsonEncode({'ok': false, 'error': 'wake_at 必须是将来的时间'});
-            }
-            if (local.difference(current) > const Duration(days: 7)) {
-              return jsonEncode({'ok': false, 'error': '最多只能预约 7 天内'});
-            }
-            await state.writeWake(
-              assistantId,
-              at: local.toUtc(),
-              reason: reason.isEmpty ? null : reason,
-            );
-            wokeAt = local.toUtc();
-            return jsonEncode({'ok': true, 'wake_at': local.toIso8601String()});
-          default:
-            return jsonEncode({'ok': false, 'error': '未知工具：$name'});
+        Object? result;
+        if (externalTools != null &&
+            !localToolNames.contains(name) &&
+            externalTools.names.contains(name)) {
+          result = await externalTools.handler(
+            name,
+            args,
+            toolCallId: toolCallId,
+          );
+        } else {
+          result = await handleLocalTool(name, args);
         }
+        activity.add(_activityLine(name, args, result));
+        return result;
       } on _TideFreeStop {
         rethrow;
       } on ThoughtNotFoundException catch (e) {
@@ -414,7 +607,7 @@ class TideFreeTimeService {
         config: config,
         modelId: modelId,
         messages: messages,
-        tools: _toolDefinitions(),
+        tools: [..._toolDefinitions(), ...?externalTools?.definitions],
         onToolCall: onToolCall,
         assistant: assistant,
         settings: settings,
@@ -428,15 +621,32 @@ class TideFreeTimeService {
       debugPrint('[TideFree] session failed: $e');
     }
 
+    try {
+      if (activity.isEmpty) {
+        await state.writeDigest(assistant.id, '');
+      } else {
+        final digest = '${_stamp(_clock())} 自由时间：\n${activity.join('\n')}';
+        await state.writeDigest(
+          assistant.id,
+          digest.length > 1600 ? '${digest.substring(0, 1599)}…' : digest,
+        );
+      }
+    } catch (e) {
+      debugPrint('[TideFree] digest save failed: $e');
+    }
+
     return TideFreeTimeResult(
       assistantId: assistant.id,
       conversationId: conversation.id,
       toolCalls: toolCalls,
       memoriesWritten: memoriesWritten,
       thoughtsWritten: thoughtsWritten,
+      thoughtsMerged: thoughtsMerged,
+      thoughtsSkipped: thoughtsSkipped,
       reviewed: reviewed,
       wokeAt: wokeAt,
       error: error,
+      sentProactive: sentProactive,
     );
   }
 
@@ -461,6 +671,7 @@ class TideFreeTimeService {
     required List<ThoughtEntry> pocket,
     required String? wakeReason,
     required DateTime now,
+    bool hasExternalTools = false,
   }) async {
     final modelId =
         resolveChatModel(
@@ -509,7 +720,14 @@ class TideFreeTimeService {
       ..writeln('- choose_thoughts：选择 0–3 条 open 念头放进口袋，留给下次自由时间。')
       ..writeln('- write_note：写下这段时间真正值得留下的经历（memories）或新念头（thoughts）；没有就不写。')
       ..writeln('- schedule_wake：如果以后想自己醒来继续想，可以定一个 7 天内的时间。')
+      ..writeln(
+        '- send_proactive：想主动对用户说一句话时用；正文由你自己写，一次自由时间最多一条，安静时段（23:30–07:00）不能发。',
+      )
+      ..writeln('- 你可以根据念头调用工具做事，再决定要不要给用户发消息；工具做了什么只作为你自己的背景，是否告诉用户、说多少由你决定。')
       ..writeln('原则：不要编造事实；不要重复已经存在的记忆或念头；不要提及预算、token 或系统提示；保持你自己的说话方式。');
+    if (hasExternalTools) {
+      prompt.writeln('\n已启用的 MCP 工具也在工具列表里，可以直接调用。');
+    }
     if (wakeReason != null && wakeReason.trim().isNotEmpty) {
       prompt.writeln('\n你是在自己之前约定的时间醒来的：${wakeReason.trim()}');
     }
@@ -664,12 +882,45 @@ class TideFreeTimeService {
         },
       },
     },
+    {
+      'type': 'function',
+      'function': {
+        'name': 'send_proactive',
+        'description':
+            '在自由时间里主动给用户发一条消息。正文由你自己写；是否提起你刚才用工具做了什么由你决定。一次自由时间最多一条；安静时段（23:30–07:00）不能发。',
+        'parameters': {
+          'type': 'object',
+          'properties': {
+            'text': {
+              'type': 'string',
+              'description': '要发给用户的正文。像平时一样说话，不要提工具日志、预算或系统。',
+            },
+            'reason': {
+              'type': 'string',
+              'description': '为什么现在想对用户说这句话（简短，内部记录用）。',
+            },
+          },
+          'required': ['text'],
+        },
+      },
+    },
   ];
 
-  Future<({bool ok, int memories, int thoughts, String? error})> _applyNote({
+  Future<
+    ({
+      bool ok,
+      int memories,
+      int thoughts,
+      int merged,
+      int skipped,
+      String? error,
+    })
+  >
+  _applyNote({
     required String assistantId,
     required Map<String, dynamic> args,
     required DateTime now,
+    required Future<String> Function(String prompt, String requestId) mergeCall,
   }) async {
     final rawMemories = args['memories'];
     final rawThoughts = args['thoughts'];
@@ -680,11 +931,20 @@ class TideFreeTimeService {
         ? rawUnfinished.cast<String, dynamic>()
         : null;
     if (memories.isEmpty && thoughtItems.isEmpty && unfinished == null) {
-      return (ok: true, memories: 0, thoughts: 0, error: null);
+      return (
+        ok: true,
+        memories: 0,
+        thoughts: 0,
+        merged: 0,
+        skipped: 0,
+        error: null,
+      );
     }
 
     var memoryCount = 0;
     var thoughtCount = 0;
+    var mergedCount = 0;
+    var skippedCount = 0;
     final errors = <String>[];
     String? originMemoryId;
 
@@ -726,45 +986,126 @@ class TideFreeTimeService {
       }
     }
 
+    final proposed =
+        <
+          ({
+            String text,
+            double valence,
+            double arousal,
+            bool affectKnown,
+            DateTime? nextReviewAt,
+          })
+        >[];
     for (final raw in thoughtItems.take(maxNoteThoughts)) {
       if (raw is! Map) continue;
       final map = raw.cast<String, dynamic>();
       final text = _clipText(map['text']?.toString() ?? '', 500);
       if (text.isEmpty) continue;
       final affect = _affect(map);
-      try {
-        await thoughts.create(
-          assistantId: assistantId,
-          content: text,
-          source: 'offline',
-          originMemoryId: originMemoryId,
-          valence: affect.valence,
-          arousal: affect.arousal,
-          affectKnown: affect.known,
-          now: now,
-        );
-        thoughtCount++;
-      } on ThoughtLimitException catch (e) {
-        errors.add(e.message);
-      } catch (e) {
-        errors.add('thought: $e');
-      }
+      proposed.add((
+        text: text,
+        valence: affect.valence,
+        arousal: affect.arousal,
+        affectKnown: affect.known,
+        nextReviewAt: null,
+      ));
     }
-
     if (unfinished != null) {
       final text = _clipText(unfinished['text']?.toString() ?? '', 500);
       if (text.isNotEmpty) {
         final affect = _affect(unfinished);
+        proposed.add((
+          text: text,
+          valence: affect.valence,
+          arousal: affect.arousal,
+          affectKnown: affect.known,
+          nextReviewAt: now.add(const Duration(days: 1)),
+        ));
+      }
+    }
+
+    if (proposed.isNotEmpty) {
+      // Only ask the model to merge when an existing open thought shares at
+      // least one token. With no candidates the deterministic create path is
+      // already enough, and a call would only waste tokens.
+      final candidateMap = <String, ThoughtEntry>{};
+      for (final item in proposed) {
+        for (final candidate in await thoughts.similarOpen(
+          assistantId: assistantId,
+          content: item.text,
+          limit: 5,
+        )) {
+          candidateMap[candidate.id] = candidate;
+        }
+      }
+
+      var decisions =
+          <int, ({String action, String? targetId, String? mergedContent})>{};
+      if (candidateMap.isNotEmpty) {
+        final itemsText = [
+          for (var i = 0; i < proposed.length; i++)
+            '[${i + 1}] ${proposed[i].text}',
+        ].join('\n');
+        final entriesText = [
+          for (final candidate in candidateMap.values)
+            '- ${candidate.id} ${candidate.content}',
+        ].join('\n');
+        final prompt = ThoughtPrompts.buildMergePrompt(
+          lang: settings.resolvedMemoryPromptLang,
+          items: itemsText,
+          entries: entriesText,
+        );
+        try {
+          final raw = await mergeCall(
+            prompt,
+            'tide-thought-merge-$assistantId-${now.microsecondsSinceEpoch}',
+          );
+          decisions = _parseThoughtDecisions(raw, candidateMap.keys.toSet());
+        } catch (e) {
+          debugPrint('[TideFree] thought merge failed: $e');
+        }
+      }
+
+      for (var i = 0; i < proposed.length; i++) {
+        final item = proposed[i];
+        final decision = decisions[i + 1];
+        if (decision != null && decision.action == 'SKIP') {
+          skippedCount++;
+          continue;
+        }
+        if (decision != null &&
+            decision.action == 'MERGE' &&
+            decision.targetId != null) {
+          final target = candidateMap[decision.targetId!];
+          if (target != null) {
+            final merged = _clipText(
+              decision.mergedContent ?? target.content,
+              500,
+            );
+            try {
+              await thoughts.updateContent(
+                id: target.id,
+                assistantId: assistantId,
+                content: merged,
+                now: now,
+              );
+              mergedCount++;
+              continue;
+            } catch (e) {
+              errors.add('thought merge: $e');
+            }
+          }
+        }
         try {
           await thoughts.create(
             assistantId: assistantId,
-            content: text,
+            content: item.text,
             source: 'offline',
             originMemoryId: originMemoryId,
-            valence: affect.valence,
-            arousal: affect.arousal,
-            affectKnown: affect.known,
-            nextReviewAt: now.add(const Duration(days: 1)),
+            valence: item.valence,
+            arousal: item.arousal,
+            affectKnown: item.affectKnown,
+            nextReviewAt: item.nextReviewAt,
             now: now,
           );
           thoughtCount++;
@@ -780,8 +1121,64 @@ class TideFreeTimeService {
       ok: errors.isEmpty,
       memories: memoryCount,
       thoughts: thoughtCount,
+      merged: mergedCount,
+      skipped: skippedCount,
       error: errors.isEmpty ? null : errors.join('; '),
     );
+  }
+
+  /// Parses the JSON returned by the thought merge prompt. Invalid entries
+  /// are ignored, which degrades to SQLite-free deterministic create/dedupe.
+  Map<int, ({String action, String? targetId, String? mergedContent})>
+  _parseThoughtDecisions(String raw, Set<String> candidateIds) {
+    var text = raw.trim();
+    final fence = RegExp(r'```(?:json)?\s*([\s\S]*?)```').firstMatch(text);
+    if (fence != null) text = fence.group(1)!.trim();
+    final start = text.indexOf('{');
+    final end = text.lastIndexOf('}');
+    if (start < 0 || end <= start) return {};
+    try {
+      final decoded = jsonDecode(text.substring(start, end + 1));
+      if (decoded is! Map) return {};
+      final rawResults = decoded['results'];
+      if (rawResults is! List) return {};
+      final out =
+          <int, ({String action, String? targetId, String? mergedContent})>{};
+      for (final rawItem in rawResults) {
+        if (rawItem is! Map) continue;
+        final rawIndex = rawItem['index'];
+        final index = rawIndex is num
+            ? rawIndex.toInt()
+            : int.tryParse('$rawIndex');
+        if (index == null || index < 1) continue;
+        final action = (rawItem['action'] ?? '')
+            .toString()
+            .trim()
+            .toUpperCase();
+        final targetId = rawItem['targetId']?.toString().trim();
+        final merged = rawItem['mergedContent']?.toString().trim();
+        if (action == 'MERGE') {
+          if (targetId == null ||
+              !candidateIds.contains(targetId) ||
+              merged == null ||
+              merged.isEmpty) {
+            continue;
+          }
+          out[index] = (
+            action: 'MERGE',
+            targetId: targetId,
+            mergedContent: merged,
+          );
+        } else if (action == 'SKIP') {
+          out[index] = (action: 'SKIP', targetId: null, mergedContent: null);
+        } else if (action == 'NEW') {
+          out[index] = (action: 'NEW', targetId: null, mergedContent: null);
+        }
+      }
+      return out;
+    } catch (_) {
+      return {};
+    }
   }
 
   ({double valence, double arousal, bool known}) _affect(
@@ -795,6 +1192,45 @@ class TideFreeTimeService {
       arousal: (a is num ? a.toDouble() : 0.3).clamp(0.0, 1.0),
       known: known,
     );
+  }
+
+  static String _activityLine(
+    String name,
+    Map<String, dynamic> args,
+    Object? result,
+  ) {
+    final arg = _digestText(jsonEncode(args), 100);
+    final resultText = result is String
+        ? result
+        : result is McpToolResult
+        ? result.markdown
+        : (result?.toString() ?? '');
+    final res = _digestText(resultText, 240);
+    return '- $name($arg) → $res';
+  }
+
+  static String _digestText(String text, int limit) {
+    final flat = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (flat.length <= limit) return flat;
+    return '${flat.substring(0, limit - 1)}…';
+  }
+
+  static String _messageText(String text, int limit) {
+    final clean = text.trim();
+    return clean.length > limit ? clean.substring(0, limit) : clean;
+  }
+
+  static bool _isQuietHours(DateTime now) {
+    final local = now.isUtc ? now.toLocal() : now;
+    final minute = local.hour * 60 + local.minute;
+    return minute >= 23 * 60 + 30 || minute < 7 * 60;
+  }
+
+  static String _stamp(DateTime at) {
+    final local = at.isUtc ? at.toLocal() : at;
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${local.year.toString().padLeft(4, '0')}-${two(local.month)}-'
+        '${two(local.day)} ${two(local.hour)}:${two(local.minute)}';
   }
 
   static String _clipText(String text, int limit) {

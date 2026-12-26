@@ -109,6 +109,7 @@ class ProactiveCareMessageFlow {
     required this.settings,
     this.memoryStore,
     this.memoryContextBuilder,
+    this.freeTimeContextBuilder,
     this.instructionInjectionStore,
     this.worldBookStore,
     ProactiveCareDecisionSender? decisionSender,
@@ -128,6 +129,11 @@ class ProactiveCareMessageFlow {
   /// assistant_memories block. Falls back to [memoryStore] when null (tests
   /// and older call sites).
   final Future<String> Function(Assistant assistant)? memoryContextBuilder;
+
+  /// Optional compact summary of the assistant's latest free-time activity
+  /// (tools used, notes written). Injected into the letter prompt as context
+  /// only; whether the letter mentions it is the model's decision.
+  final Future<String> Function(Assistant assistant)? freeTimeContextBuilder;
   final InstructionInjectionStore? instructionInjectionStore;
   final WorldBookStore? worldBookStore;
   final ProactiveCareDecisionSender decisionSender;
@@ -337,6 +343,23 @@ class ProactiveCareMessageFlow {
         if (block.isNotEmpty) systemBlocks.add(block);
       } catch (e) {
         debugPrint('[ProactiveCare] Memory injection failed: $e');
+      }
+    }
+
+    final digestBuilder = freeTimeContextBuilder;
+    if (digestBuilder != null) {
+      try {
+        final digest = (await digestBuilder(assistant)).trim();
+        if (digest.isNotEmpty) {
+          systemBlocks.add(
+            '## 你上次自由时间的活动\n'
+            '下面是你最近一次自由时间里做过的事，只作为背景。'
+            '是否向用户提起、提多少由你自己决定；不需要把工具调用过程或工具日志念给用户。\n'
+            '$digest',
+          );
+        }
+      } catch (e) {
+        debugPrint('[ProactiveCare] Free-time context injection failed: $e');
       }
     }
 

@@ -1438,4 +1438,27 @@ void main() {
       });
     });
   });
+
+  test('injects the free-time digest as optional letter context', () async {
+    final flow = ProactiveCareMessageFlow(
+      chatService: chatService,
+      settings: settings,
+      freeTimeContextBuilder: (assistant) async =>
+          '2026-12-26 12:00 自由时间：\n'
+          '- ext__lookup({"query":"夏天"}) → 找到 2 条资料',
+    );
+    final messages = await flow.buildCareApiMessages(
+      assistant: const Assistant(id: 'a', name: 'A'),
+      modelId: 'gpt-test',
+      userNickname: 'User',
+      history: const [],
+      carePrompt: '主动找我聊天',
+      now: DateTime.now(),
+    );
+    final system = (messages.first['content'] ?? '').toString();
+    expect(system, contains('你上次自由时间的活动'));
+    expect(system, contains('ext__lookup'));
+    expect(system, contains('是否向用户提起、提多少由你自己决定'));
+    expect(system, contains('不需要把工具调用过程或工具日志念给用户'));
+  });
 }

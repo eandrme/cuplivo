@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:Cuplivo/core/database/app_database.dart';
 import 'package:Cuplivo/core/database/business_preferences.dart';
 import 'package:Cuplivo/core/database/business_repository.dart';
@@ -91,6 +93,10 @@ void main() {
     required TideFreeTimeSend sender,
     String memoryBlock = '<memory-test/>',
     ChatService? chat,
+    DateTime Function()? clock,
+    TideFreeTimeTextSend? textSender,
+    TideExternalToolsBuilder? externalToolsBuilder,
+    TideProactiveMessageSender? proactiveSender,
   }) => TideFreeTimeService(
     chatService: chat ?? _FakeChatService([conversation]),
     settings: settings,
@@ -101,6 +107,10 @@ void main() {
     memoryContextBuilder: (assistant) async => memoryBlock,
     userNickname: () => 'User',
     sender: sender,
+    clock: clock,
+    textSender: textSender,
+    externalToolsBuilder: externalToolsBuilder,
+    proactiveSender: proactiveSender,
   );
 
   test(
@@ -270,6 +280,247 @@ void main() {
       expect(calls, 1);
       expect((await state.readWake(assistant.id)).at, isNull);
       expect(result!.thoughtsWritten, 1);
+    },
+  );
+
+  test('send_proactive sends one message and refuses a second one', () async {
+    final clock = DateTime(2026, 12, 26, 12);
+    final local = Conversation(
+      title: 'Chat',
+      assistantId: assistant.id,
+      updatedAt: clock.subtract(const Duration(hours: 2)).toUtc(),
+    );
+    final sent = <String>[];
+    final toolResults = <String>[];
+    // ignore: prefer_function_declarations_over_variables
+    final sender =
+        ({
+          required config,
+          required modelId,
+          required messages,
+          tools,
+          onToolCall,
+          required assistant,
+          required settings,
+          requestId,
+          conversationId,
+        }) async {
+          toolResults.add(
+            '${await onToolCall?.call('send_proactive', {'text': '今天想到你，想和你说句话。'})}',
+          );
+          toolResults.add(
+            '${await onToolCall?.call('send_proactive', {'text': '再来一条'})}',
+          );
+          return const TextGenerationResult(parts: []);
+        };
+    final result = await service(
+      sender: sender,
+      chat: _FakeChatService([local]),
+      clock: () => clock,
+      proactiveSender:
+          ({
+            required assistant,
+            required conversation,
+            required text,
+            reason,
+          }) async {
+            sent.add(text);
+          },
+    ).maybeRun();
+    expect(result, isNotNull);
+    expect(result!.sentProactive, isTrue);
+    expect(sent, ['今天想到你，想和你说句话。']);
+    expect(toolResults.where((r) => r.contains('"ok":true')), hasLength(1));
+    expect(toolResults.last, contains('已经发过一条消息'));
+  });
+
+  test('send_proactive refuses quiet hours', () async {
+    final clock = DateTime(2026, 12, 26, 23, 45);
+    final local = Conversation(
+      title: 'Chat',
+      assistantId: assistant.id,
+      updatedAt: clock.subtract(const Duration(hours: 2)).toUtc(),
+    );
+    var sent = 0;
+    var toolResult = '';
+    // ignore: prefer_function_declarations_over_variables
+    final sender =
+        ({
+          required config,
+          required modelId,
+          required messages,
+          tools,
+          onToolCall,
+          required assistant,
+          required settings,
+          requestId,
+          conversationId,
+        }) async {
+          toolResult =
+              '${await onToolCall?.call('send_proactive', {'text': '想说句话'})}';
+          return const TextGenerationResult(parts: []);
+        };
+    final result = await service(
+      sender: sender,
+      chat: _FakeChatService([local]),
+      clock: () => clock,
+      proactiveSender:
+          ({
+            required assistant,
+            required conversation,
+            required text,
+            reason,
+          }) async {
+            sent++;
+          },
+    ).maybeRun();
+    expect(result, isNotNull);
+    expect(result!.sentProactive, isFalse);
+    expect(sent, 0);
+    expect(toolResult, contains('安静时段'));
+  });
+
+  test('passes external tools and records the activity digest', () async {
+    final clock = DateTime(2026, 12, 26, 12);
+    final local = Conversation(
+      title: 'Chat',
+      assistantId: assistant.id,
+      updatedAt: clock.subtract(const Duration(hours: 2)).toUtc(),
+    );
+    final calls = <String>[];
+    final returned = <String>[];
+    // ignore: prefer_function_declarations_over_variables
+    final sender =
+        ({
+          required config,
+          required modelId,
+          required messages,
+          tools,
+          onToolCall,
+          required assistant,
+          required settings,
+          requestId,
+          conversationId,
+        }) async {
+          final names = tools!
+              .map((t) => ((t['function'] as Map)['name']).toString())
+              .toList();
+          expect(names, contains('ext__lookup'));
+          returned.add(
+            '${await onToolCall?.call('ext__lookup', {'query': '夏天'})}',
+          );
+          return const TextGenerationResult(parts: []);
+        };
+    final result = await service(
+      sender: sender,
+      chat: _FakeChatService([local]),
+      clock: () => clock,
+      externalToolsBuilder:
+          ({
+            required assistant,
+            required conversation,
+            required providerKey,
+            required modelId,
+            required config,
+          }) async => TideExternalTools(
+            definitions: [
+              {
+                'type': 'function',
+                'function': {
+                  'name': 'ext__lookup',
+                  'description': 'lookup',
+                  'parameters': {'type': 'object', 'properties': {}},
+                },
+              },
+            ],
+            names: {'ext__lookup'},
+            handler: (name, args, {toolCallId}) async {
+              calls.add('$name:${args['query']}');
+              return '找到 2 条资料';
+            },
+          ),
+    ).maybeRun();
+    expect(result, isNotNull);
+    expect(result!.toolCalls, 1);
+    expect(calls, ['ext__lookup:夏天']);
+    expect(returned.single, '找到 2 条资料');
+    final digest = await state.readDigest(assistant.id);
+    expect(digest, contains('ext__lookup'));
+    expect(digest, contains('找到 2 条资料'));
+  });
+
+  test(
+    'merges a new thought with an existing open one via the merge prompt',
+    () async {
+      final existing = await thoughts.create(
+        assistantId: assistant.id,
+        content: '我在想为什么总是害怕离别',
+      );
+      final clock = DateTime(2026, 12, 26, 12);
+      final local = Conversation(
+        title: 'Chat',
+        assistantId: assistant.id,
+        updatedAt: clock.subtract(const Duration(hours: 2)).toUtc(),
+      );
+      var mergePrompt = '';
+      // ignore: prefer_function_declarations_over_variables
+      final sender =
+          ({
+            required config,
+            required modelId,
+            required messages,
+            tools,
+            onToolCall,
+            required assistant,
+            required settings,
+            requestId,
+            conversationId,
+          }) async {
+            await onToolCall?.call('write_note', {
+              'thoughts': [
+                {'text': '我在想为什么总是害怕离别，也许和那年搬家有关'},
+              ],
+            });
+            return const TextGenerationResult(parts: []);
+          };
+      final result = await service(
+        sender: sender,
+        chat: _FakeChatService([local]),
+        clock: () => clock,
+        textSender:
+            ({
+              required config,
+              required modelId,
+              required prompt,
+              required assistant,
+              required settings,
+              requestId,
+              conversationId,
+            }) async {
+              mergePrompt = prompt;
+              return jsonEncode({
+                'results': [
+                  {
+                    'index': 1,
+                    'action': 'MERGE',
+                    'targetId': existing.id,
+                    'mergedContent': '我在想为什么总是害怕离别，也许和那年搬家有关。',
+                  },
+                ],
+              });
+            },
+      ).maybeRun();
+      expect(result, isNotNull);
+      expect(result!.thoughtsMerged, 1);
+      expect(result.thoughtsWritten, 0);
+      expect(
+        mergePrompt,
+        matches(RegExp('念头去重合并判断器|thought deduplication and merge judge')),
+      );
+      expect(mergePrompt, contains(existing.id));
+      final open = await thoughts.openForAssistant(assistant.id);
+      expect(open, hasLength(1));
+      expect(open.single.content, '我在想为什么总是害怕离别，也许和那年搬家有关。');
     },
   );
 }

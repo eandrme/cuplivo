@@ -215,4 +215,13 @@ void main() {
       throwsA(isA<ThoughtLimitException>()),
     );
   });
+
+  test('ensurePocket auto-picks three open thoughts by default', () async {
+    for (final content in ['海边那场雨把伞吹翻了', '深夜路灯下的猫', '桌上的书还没合上', '窗外的风有点凉']) {
+      await thoughts.create(assistantId: 'a1', content: content);
+    }
+    final pocket = await thoughts.ensurePocket('a1');
+    expect(pocket, hasLength(3));
+    expect(await thoughts.pocketFor('a1'), hasLength(3));
+  });
 }
