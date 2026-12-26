@@ -567,7 +567,7 @@ class _AssistantCopyPanelState extends State<_AssistantCopyPanel> {
         }),
       ),
     );
-    for (final type in MemoryType.values) {
+    for (final type in MemoryType.userTypes) {
       final entries = data.entries.where((e) => e.type == type).toList();
       if (entries.isEmpty) continue;
       final selected = entries

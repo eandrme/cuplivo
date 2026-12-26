@@ -839,8 +839,24 @@ class _GateOnContentRepo extends MemoryRepository {
   final Completer<void> gate;
 
   @override
-  Future<MemoryEntry?> updateContent(String id, String content) async {
+  Future<MemoryEntry?> updateContent(
+    String id,
+    String content, {
+    double? valence,
+    double? arousal,
+    double? importance,
+    bool? affectKnown,
+    bool? pinned,
+  }) async {
     await gate.future;
-    return super.updateContent(id, content);
+    return super.updateContent(
+      id,
+      content,
+      valence: valence,
+      arousal: arousal,
+      importance: importance,
+      affectKnown: affectKnown,
+      pinned: pinned,
+    );
   }
 }

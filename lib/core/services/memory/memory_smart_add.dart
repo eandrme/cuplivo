@@ -73,12 +73,24 @@ class SmartAddItem {
     required this.content,
     required this.scope,
     this.assistantId,
+    this.valence,
+    this.arousal,
+    this.importance,
+    this.pinned = false,
   });
 
   final MemoryType type;
   final String content;
   final MemoryScope scope;
   final String? assistantId;
+
+  /// Optional Tide v2 affect metadata supplied by the model.
+  final double? valence;
+  final double? arousal;
+  final double? importance;
+  final bool pinned;
+
+  bool get affectKnown => valence != null || arousal != null;
 }
 
 /// Smart Add: candidate retrieval, LLM judge, NEW/MERGE/CONFLICT/SKIP (§12.6).
@@ -446,6 +458,11 @@ class MemorySmartAdd {
           type: item.type,
           content: item.content,
           source: source,
+          valence: item.valence ?? 0.0,
+          arousal: item.arousal ?? 0.3,
+          importance: item.importance ?? 0.0,
+          affectKnown: item.affectKnown,
+          pinned: item.pinned,
         );
         for (final rid in normalized.relatedIds) {
           await repository.linkBidirectional(created.id, rid);
@@ -479,6 +496,11 @@ class MemorySmartAdd {
         final updated = await repository.updateContent(
           normalized.targetId!,
           normalized.mergedContent!.trim(),
+          valence: item.valence,
+          arousal: item.arousal,
+          importance: item.importance,
+          affectKnown: item.affectKnown ? true : null,
+          pinned: item.pinned ? true : null,
         );
         traceStep?.addMutation(
           MemoryTraceMutation(
@@ -506,6 +528,11 @@ class MemorySmartAdd {
           type: item.type,
           content: item.content,
           source: source,
+          valence: item.valence ?? 0.0,
+          arousal: item.arousal ?? 0.3,
+          importance: item.importance ?? 0.0,
+          affectKnown: item.affectKnown,
+          pinned: item.pinned,
         );
         await repository.linkBidirectional(created.id, oldId);
         for (final rid in normalized.relatedIds) {

@@ -2407,8 +2407,17 @@ final class BusinessSettingsRouter {
           kind,
           payload,
           requiredStrings: const {'id', 'scope', 'type', 'content'},
-          strings: const {'status', 'source', 'assistantId'},
-          numbers: const {'createdAt', 'updatedAt'},
+          strings: const {'status', 'source', 'assistantId', 'archiveReason'},
+          booleans: const {'affectKnown', 'pinned'},
+          numbers: const {
+            'createdAt',
+            'updatedAt',
+            'valence',
+            'arousal',
+            'importance',
+            'strength',
+            'lastDecayAt',
+          },
           stringLists: const {'relatedIds', 'migrationIds'},
         );
         final scope = payload['scope'] as String;
@@ -2419,11 +2428,15 @@ final class BusinessSettingsRouter {
         if (type != 'identity' &&
             type != 'workflow' &&
             type != 'voice' &&
-            type != 'instruction') {
+            type != 'instruction' &&
+            type != 'experience') {
           throw FormatException(kind.sourceKey);
         }
         final status = payload['status'];
-        if (status != null && status != 'active' && status != 'archived') {
+        if (status != null &&
+            status != 'active' &&
+            status != 'cold' &&
+            status != 'archived') {
           throw FormatException(kind.sourceKey);
         }
         final source = payload['source'];
@@ -2431,7 +2444,13 @@ final class BusinessSettingsRouter {
             source != 'manual' &&
             source != 'tool' &&
             source != 'extracted' &&
-            source != 'distilled') {
+            source != 'distilled' &&
+            source != 'offline' &&
+            source != 'thought' &&
+            source != 'legacy') {
+          throw FormatException(kind.sourceKey);
+        }
+        if (type == 'experience' && scope != 'assistant') {
           throw FormatException(kind.sourceKey);
         }
         final assistantId = payload['assistantId'];

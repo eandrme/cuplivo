@@ -25,6 +25,7 @@ abstract final class MemoryTools {
   static const String memorySearchProfile = 'memory_search_profile';
   static const String memoryEdit = 'memory_edit';
   static const String memoryDelete = 'memory_delete';
+  static const String memoryReinforce = 'memory_reinforce';
   static const String updateUserProfile = 'update_user_profile';
   static const String chatSearch = 'chat_search';
 
@@ -34,6 +35,7 @@ abstract final class MemoryTools {
     memorySearchProfile,
     memoryEdit,
     memoryDelete,
+    memoryReinforce,
     updateUserProfile,
   };
 
@@ -42,6 +44,7 @@ abstract final class MemoryTools {
     memoryUpdate,
     memoryEdit,
     memoryDelete,
+    memoryReinforce,
     updateUserProfile,
   };
 
@@ -79,6 +82,7 @@ abstract final class MemoryTools {
         out.add(_defMemoryUpdate(lang, assistant.memoryWriteScope));
         out.add(_defMemoryEdit(lang));
         out.add(_defMemoryDelete(lang));
+        out.add(_defMemoryReinforce(lang));
         if (assistant.useUserProfile) out.add(_defUpdateUserProfile(lang));
       }
     }
@@ -99,6 +103,7 @@ abstract final class MemoryTools {
       _defMemoryUpdate(lang, MemoryWriteScope.toolDefaultGlobal),
       _defMemoryEdit(lang),
       _defMemoryDelete(lang),
+      _defMemoryReinforce(lang),
       _defUpdateUserProfile(lang),
       _defChatSearch(lang),
     ];
@@ -324,6 +329,15 @@ abstract final class MemoryTools {
             traceStep: step,
           );
           await onMutated?.call();
+        case memoryReinforce:
+          result = await _handleMemoryReinforce(
+            args: args,
+            assistant: assistant,
+            repository: repository,
+            chatRepository: chatRepository,
+            traceStep: step,
+          );
+          await onMutated?.call();
         case updateUserProfile:
           result = await _handleUpdateUserProfile(
             args: args,
@@ -482,11 +496,11 @@ abstract final class MemoryTools {
       );
     }
 
-    final all = await chatRepository.queryVisibleMemories(
+    final all = (await chatRepository.queryVisibleMemories(
       assistantId: assistant.id,
       type: type,
       includeArchived: includeArchived,
-    );
+    )).where((e) => !e.type.isSelf).toList(growable: false);
     final start = offset.clamp(0, all.length);
     final end = start + limit.clamp(0, all.length - start);
     final returned = all.sublist(start, end);
@@ -548,6 +562,10 @@ abstract final class MemoryTools {
         content: content,
         scope: scope,
         assistantId: assistantId,
+        valence: _asDouble(args['valence']),
+        arousal: _asDouble(args['arousal']),
+        importance: _asDouble(args['importance']),
+        pinned: _asBool(args['pinned']) ?? false,
       ),
       visibilityAssistantId: assistant.id,
       source: MemorySource.tool,
@@ -592,13 +610,13 @@ abstract final class MemoryTools {
       });
     }
 
-    final matched = await chatRepository.searchMemories(
+    final matched = (await chatRepository.searchMemories(
       assistantId: assistant.id,
       tokens: tokens,
       type: type,
       matchAll: true,
       limit: limit,
-    );
+    )).where((e) => !e.type.isSelf).toList(growable: false);
 
     final matchedIds = {for (final e in matched) e.id};
     // relatedId → first via matched id (matched order).
@@ -616,7 +634,8 @@ abstract final class MemoryTools {
     final relatedFiltered = relatedEntries
         .where(
           (e) =>
-              e.status == MemoryStatus.active &&
+              e.isVisible &&
+              !e.type.isSelf &&
               _isVisible(e, assistant.id) &&
               !matchedIds.contains(e.id),
         )
@@ -675,7 +694,8 @@ abstract final class MemoryTools {
     final found = await chatRepository.memoriesByIds([id]);
     final entry = found.isEmpty ? null : found.first;
     if (entry == null ||
-        entry.status != MemoryStatus.active ||
+        !entry.isVisible ||
+        entry.type.isSelf ||
         !_isVisible(entry, assistant.id)) {
       return toolError(
         error: 'memory_not_found',
@@ -712,6 +732,51 @@ abstract final class MemoryTools {
     });
   }
 
+  static Future<String> _handleMemoryReinforce({
+    required Map<String, dynamic> args,
+    required Assistant assistant,
+    required MemoryRepository repository,
+    required ChatDatabaseRepository chatRepository,
+    MemoryTraceStep? traceStep,
+  }) async {
+    final id = (args['id'] ?? '').toString().trim();
+    if (id.isEmpty) {
+      return toolError(
+        error: 'invalid_memory_id',
+        message: 'id is required (e.g. mem_a1b2c3d4).',
+        tool: memoryReinforce,
+      );
+    }
+    final found = await chatRepository.memoriesByIds([id]);
+    final entry = found.isEmpty ? null : found.first;
+    if (entry == null ||
+        !entry.isVisible ||
+        entry.type.isSelf ||
+        !_isVisible(entry, assistant.id)) {
+      return toolError(
+        error: 'memory_not_found',
+        message: 'No live visible memory was found for id $id.',
+        tool: memoryReinforce,
+        instruction:
+            'Use memory_read or memory_search_profile to obtain a valid id; do not invent one.',
+      );
+    }
+    final updated = await repository.reinforce(id, delta: 0.1);
+    if (updated == null) {
+      return toolError(
+        error: 'memory_not_found',
+        message: 'No live visible memory was found for id $id.',
+        tool: memoryReinforce,
+      );
+    }
+    return jsonEncode({
+      'action': 'REINFORCE',
+      'id': updated.id,
+      'strength': updated.strength,
+      'status': MemoryEntry.statusToString(updated.status),
+    });
+  }
+
   static Future<String> _handleMemoryDelete({
     required Map<String, dynamic> args,
     required Assistant assistant,
@@ -730,7 +795,9 @@ abstract final class MemoryTools {
 
     final found = await chatRepository.memoriesByIds([id]);
     final entry = found.isEmpty ? null : found.first;
-    if (entry == null || !_isVisible(entry, assistant.id)) {
+    if (entry == null ||
+        entry.type.isSelf ||
+        !_isVisible(entry, assistant.id)) {
       return toolError(
         error: 'memory_not_found',
         message: 'No visible memory was found for id $id.',
@@ -987,6 +1054,36 @@ abstract final class MemoryTools {
             ? '一条完整、自包含的第三人称陈述句，例如「用户偏好直接、可落地的中文说明」。不要使用「这个」「刚才」等指回本次对话的词。'
             : 'One complete, self-contained third-person statement, e.g. "The user prefers direct, actionable explanations in Chinese." Avoid deictic words that refer back to this conversation.',
       },
+      'valence': {
+        'type': 'number',
+        'minimum': -1,
+        'maximum': 1,
+        'description': zh
+            ? '可选：这条记忆的情绪色彩，-1 很负面，0 中性，1 很正面。不确定时省略。'
+            : 'Optional: emotional colour of this memory, -1 very negative, 0 neutral, 1 very positive. Omit when unsure.',
+      },
+      'arousal': {
+        'type': 'number',
+        'minimum': 0,
+        'maximum': 1,
+        'description': zh
+            ? '可选：这条记忆的情绪强度，0 平静，1 强烈。不确定时省略。'
+            : 'Optional: emotional intensity of this memory, 0 calm, 1 intense. Omit when unsure.',
+      },
+      'importance': {
+        'type': 'number',
+        'minimum': 0,
+        'maximum': 1,
+        'description': zh
+            ? '可选：长期保留价值，0 到 1；不要都给高分。'
+            : 'Optional: long-term retention value from 0 to 1; do not rate everything high.',
+      },
+      'pinned': {
+        'type': 'boolean',
+        'description': zh
+            ? '可选：只在用户明确要求长期记住、不要忘记时设为 true。'
+            : 'Optional: true only when the user explicitly asks to remember this long term.',
+      },
     };
     if (writeScope == MemoryWriteScope.toolDefaultGlobal ||
         writeScope == MemoryWriteScope.toolDefaultAssistant) {
@@ -1094,6 +1191,31 @@ abstract final class MemoryTools {
         'description': zh
             ? '归档一条记忆（软删除）。归档后不再出现在记忆摘要和搜索结果里，用户仍可以在设置中看到并恢复。需要先用 memory_read 或 memory_search_profile 拿到条目 id。只在用户明确表示某条记忆不再成立时使用。'
             : 'Archive a memory (soft delete). Archived entries disappear from the memory summary and search results, but the user can still see and restore them in settings. First obtain the entry id via memory_read or memory_search_profile. Use only when the user clearly says a memory no longer holds.',
+        'parameters': {
+          'type': 'object',
+          'properties': {
+            'id': {
+              'type': 'string',
+              'description': zh
+                  ? '条目 id，形如 mem_a1b2c3d4。'
+                  : 'Entry id, e.g. mem_a1b2c3d4.',
+            },
+          },
+          'required': ['id'],
+        },
+      },
+    };
+  }
+
+  static Map<String, dynamic> _defMemoryReinforce(MemoryPromptLang lang) {
+    final zh = lang == MemoryPromptLang.zh;
+    return {
+      'type': 'function',
+      'function': {
+        'name': memoryReinforce,
+        'description': zh
+            ? '加固一条你实际使用/依赖的记忆（提升 strength，并把冷却中的记忆重新激活）。只应在确实用到这条记忆时调用；只是搜索到但没有使用，不要调用。需要先用 memory_read 或 memory_search_profile 拿到条目 id。'
+            : 'Reinforce a memory you actually used or relied on (raises strength and revives a cold entry). Call only when you really used it; do not call for something merely searched. First obtain the id via memory_read or memory_search_profile.',
         'parameters': {
           'type': 'object',
           'properties': {
@@ -1219,6 +1341,12 @@ abstract final class MemoryTools {
     } catch (_) {
       return null;
     }
+  }
+
+  static double? _asDouble(dynamic value) {
+    if (value is num) return value.toDouble();
+    if (value is String) return double.tryParse(value);
+    return null;
   }
 
   static bool? _asBool(dynamic value) {

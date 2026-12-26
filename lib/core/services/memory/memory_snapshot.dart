@@ -1,6 +1,7 @@
 import '../../database/chat_database_repository.dart';
 import '../../models/assistant.dart';
 import '../../models/memory_entry.dart';
+import '../../models/thought_entry.dart';
 import 'memory_block_builder.dart';
 import 'memory_prompts.dart';
 
@@ -19,6 +20,12 @@ Future<MemorySnapshotState> readMemorySnapshot({
   );
   final fields = data.profile;
   final visible = data.memories;
+  final selfMemories = assistant.enableMemory
+      ? data.selfMemories
+      : const <MemoryEntry>[];
+  final thoughts = assistant.enableMemory
+      ? data.thoughts
+      : const <ThoughtEntry>[];
   final totals = <MemoryType, int>{};
   for (final entry in visible) {
     totals.update(entry.type, (count) => count + 1, ifAbsent: () => 1);
@@ -32,6 +39,8 @@ Future<MemorySnapshotState> readMemorySnapshot({
     lang: lang,
     maxItems: maxItems,
     fullInjectionTypes: assistant.memoryFullInjectionTypes,
+    selfMemories: selfMemories,
+    thoughts: thoughts,
   );
   return (
     prefix: MemoryBlockBuilder.buildFullSnapshotPrefix(
@@ -41,6 +50,9 @@ Future<MemorySnapshotState> readMemorySnapshot({
     ),
     hash: MemoryBlockBuilder.hashBlocks(profileBlock, memoryBlock),
     isEmpty:
-        visible.isEmpty && fields.every((field) => field.value.trim().isEmpty),
+        visible.isEmpty &&
+        selfMemories.isEmpty &&
+        thoughts.isEmpty &&
+        fields.every((field) => field.value.trim().isEmpty),
   );
 }

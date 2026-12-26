@@ -122,7 +122,7 @@ class _MemoryEntriesContentState extends State<MemoryEntriesContent> {
             case _StatusFilter.all:
               break;
             case _StatusFilter.active:
-              if (e.status != MemoryStatus.active) return false;
+              if (!e.isVisible) return false;
             case _StatusFilter.archived:
               if (e.status != MemoryStatus.archived) return false;
           }
@@ -195,7 +195,7 @@ class _MemoryEntriesContentState extends State<MemoryEntriesContent> {
             maxLabelWidth: 160,
             options: [
               DesktopSelectOption(value: null, label: l10n.memoryFilterTypeAll),
-              for (final t in MemoryType.values)
+              for (final t in MemoryType.userTypes)
                 DesktopSelectOption(value: t, label: memoryTypeLabel(l10n, t)),
             ],
             onSelected: (v) async {
@@ -328,7 +328,7 @@ class _MemoryEntriesContentState extends State<MemoryEntriesContent> {
                     value: null,
                     label: l10n.memoryFilterTypeAll,
                   ),
-                  for (final t in MemoryType.values)
+                  for (final t in MemoryType.userTypes)
                     MemoryPickerOption(
                       value: t,
                       label: memoryTypeLabel(l10n, t),
@@ -397,9 +397,7 @@ class _MemoryEntriesContentState extends State<MemoryEntriesContent> {
     final ap = context.watch<AssistantProvider>();
     final source = _searchResults ?? mp.entries;
     final filtered = _filtered(source);
-    final active = filtered
-        .where((e) => e.status == MemoryStatus.active)
-        .toList();
+    final active = filtered.where((e) => e.isVisible).toList();
     final archived = filtered
         .where((e) => e.status == MemoryStatus.archived)
         .toList();

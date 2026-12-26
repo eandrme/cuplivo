@@ -19,7 +19,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   group('schema', () {
     test('stays at the baseline version', () {
-      expect(AppDatabase.currentSchemaVersion, 9);
+      expect(AppDatabase.currentSchemaVersion, 10);
     });
 
     test('a group is an extension entity row, not a table', () {

@@ -1045,7 +1045,7 @@ class _MemoryFullInjectionTypesSection extends StatelessWidget {
       description: l10n.assistantEditMemoryFullInjectionTypesSubtitle,
       selected: assistant.memoryFullInjectionTypes,
       options: [
-        for (final type in MemoryType.values)
+        for (final type in MemoryType.userTypes)
           MemoryPickerOption(value: type, label: memoryTypeLabel(l10n, type)),
       ],
     );

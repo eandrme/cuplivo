@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 
 import '../../models/memory_entry.dart';
+import '../../models/thought_entry.dart';
 import '../../models/user_profile_field.dart';
 import 'memory_prompts.dart';
 
@@ -25,10 +26,14 @@ abstract final class MemoryBlockBuilder {
     required MemoryPromptLang lang,
     required int maxItems,
     Set<MemoryType> fullInjectionTypes = const {},
+    List<MemoryEntry> selfMemories = const <MemoryEntry>[],
+    List<ThoughtEntry> thoughts = const <ThoughtEntry>[],
   }) {
     final out = StringBuffer();
     for (final type in _typeOrder) {
-      final list = visible.where((e) => e.type == type).toList();
+      final list = visible
+          .where((e) => e.type == type && e.status != MemoryStatus.archived)
+          .toList();
       if (list.isEmpty) {
         out.writeln('<user_memory type="${MemoryEntry.typeToString(type)}"/>');
         continue;
@@ -78,6 +83,25 @@ abstract final class MemoryBlockBuilder {
         out.writeln(MemoryPrompts.moreHintFor(lang));
       }
       out.writeln('</user_memory>');
+    }
+
+    // Tide v2: the assistant's own recent experiences, then its open thoughts.
+    if (selfMemories.isNotEmpty) {
+      out.writeln('<self_memory>');
+      for (final entry in selfMemories.take(5)) {
+        out.writeln(
+          '- [${fmtDate(entry.updatedAt)}] '
+          '${flatten(escape(entry.content))}',
+        );
+      }
+      out.writeln('</self_memory>');
+    }
+    if (thoughts.isNotEmpty) {
+      out.writeln('<self_thoughts>');
+      for (final thought in thoughts.take(3)) {
+        out.writeln('- [${thought.id}] ${flatten(escape(thought.content))}');
+      }
+      out.writeln('</self_thoughts>');
     }
     return out.toString();
   }
@@ -246,8 +270,41 @@ abstract final class MemoryBlockBuilder {
       if (next == null) return null;
       cursor = next;
     }
+    // Optional Tide v2 tail: <self_memory> … </self_memory> and
+    // <self_thoughts> … </self_thoughts>. Older snapshots simply don't have
+    // them, so both are optional and independent.
+    cursor =
+        _consumeTaggedBlock(
+          payload,
+          cursor,
+          '<self_memory>',
+          '</self_memory>',
+        ) ??
+        cursor;
+    cursor =
+        _consumeTaggedBlock(
+          payload,
+          cursor,
+          '<self_thoughts>',
+          '</self_thoughts>',
+        ) ??
+        cursor;
     if (payload.startsWith('\n', cursor)) cursor++;
     return cursor;
+  }
+
+  static int? _consumeTaggedBlock(
+    String payload,
+    int start,
+    String open,
+    String close,
+  ) {
+    if (!payload.startsWith(open, start)) return null;
+    final closeAt = payload.indexOf(close, start + open.length);
+    if (closeAt < 0) return null;
+    var end = closeAt + close.length;
+    if (payload.startsWith('\n', end)) end++;
+    return end;
   }
 
   static String? _leadingIntro(String payload, {required bool update}) {

@@ -20,6 +20,7 @@ import 'legacy_memory_page.dart';
 import 'memory_about_page.dart';
 import 'memory_entries_page.dart';
 import 'memory_trace_page.dart';
+import 'thoughts_page.dart';
 import 'user_profile_page.dart';
 
 /// Global memory settings: mode, model, prompt templates, data.
@@ -200,6 +201,16 @@ class MemorySettingsContent extends StatelessWidget {
         title: l10n.memorySettingsEntriesSection,
         children: [
           _NavRow(
+            title: Localizations.localeOf(context).languageCode.startsWith('zh')
+                ? '念头'
+                : 'Thoughts',
+            subtitle:
+                Localizations.localeOf(context).languageCode.startsWith('zh')
+                ? '每个助手的念头、口袋和已处理的念头'
+                : 'Open thoughts, pocket and archived thoughts per assistant',
+            onTap: () => _openThoughts(context),
+          ),
+          _NavRow(
             title: l10n.memorySettingsEntriesTitle,
             subtitle: l10n.memorySettingsEntriesSubtitle,
             onTap: () => _openMemoryEntries(context),
@@ -365,6 +376,12 @@ Future<String?> _showInjectionCountInput(
       );
     },
   );
+}
+
+Future<void> _openThoughts(BuildContext context) async {
+  await Navigator.of(
+    context,
+  ).push(MaterialPageRoute(builder: (_) => const ThoughtsPage()));
 }
 
 Future<void> _openMemoryEntries(BuildContext context) async {

@@ -24,34 +24,57 @@ class MemoryProviderV2 extends ChangeNotifier {
   bool _initialized = false;
   Future<void>? _initializationFuture;
 
-  /// Full cached entry list from the last [refresh] / [refreshAll].
-  List<MemoryEntry> get entries => List<MemoryEntry>.unmodifiable(_entries);
+  /// Cached user-facing entries from the last [refresh] / [refreshAll].
+  /// Assistant self memory (`experience`) is read through [selfFor] instead.
+  List<MemoryEntry> get entries => List<MemoryEntry>.unmodifiable(
+    _entries.where((entry) => !entry.type.isSelf),
+  );
 
   List<UserProfileField> get profileFields =>
       List<UserProfileField>.unmodifiable(_profileFields);
 
   int get orphanCount => _orphanCount;
 
-  /// Active memories visible for [assistantId] (global ∪ assistant).
+  /// Live memories (active + cold) visible for [assistantId] (global ∪
+  /// assistant), excluding the assistant's own `experience` entries: those
+  /// are self memory and stay out of the user-facing memory pages.
   List<MemoryEntry> visibleFor(String? assistantId) {
     return _entries
         .where(
           (entry) =>
-              entry.status == MemoryStatus.active &&
+              entry.isVisible &&
+              !entry.type.isSelf &&
               _isVisible(entry, assistantId),
         )
         .toList(growable: false);
   }
 
-  /// Archived memories visible for [assistantId] (global ∪ assistant).
+  /// Archived user memories visible for [assistantId] (global ∪ assistant).
   List<MemoryEntry> archivedFor(String? assistantId) {
     return _entries
         .where(
           (entry) =>
               entry.status == MemoryStatus.archived &&
+              !entry.type.isSelf &&
               _isVisible(entry, assistantId),
         )
         .toList(growable: false);
+  }
+
+  /// Self memory (assistant experience) for [assistantId], newest first.
+  List<MemoryEntry> selfFor(String? assistantId) {
+    if (assistantId == null) return const <MemoryEntry>[];
+    final self = _entries
+        .where(
+          (entry) =>
+              entry.type.isSelf &&
+              entry.isVisible &&
+              entry.scope == MemoryScope.assistant &&
+              entry.assistantId == assistantId,
+        )
+        .toList();
+    self.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    return self;
   }
 
   Future<void> initialize({String? assistantId, bool loadAll = false}) {

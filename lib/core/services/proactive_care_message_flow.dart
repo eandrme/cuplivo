@@ -108,6 +108,7 @@ class ProactiveCareMessageFlow {
     required this.chatService,
     required this.settings,
     this.memoryStore,
+    this.memoryContextBuilder,
     this.instructionInjectionStore,
     this.worldBookStore,
     ProactiveCareDecisionSender? decisionSender,
@@ -121,6 +122,12 @@ class ProactiveCareMessageFlow {
   final ChatService chatService;
   final SettingsProvider settings;
   final MemoryStore? memoryStore;
+
+  /// Tide memory v2 injection: a full memory snapshot prefix (profile, user
+  /// memories, self memory and open thoughts). When set it replaces the old
+  /// assistant_memories block. Falls back to [memoryStore] when null (tests
+  /// and older call sites).
+  final Future<String> Function(Assistant assistant)? memoryContextBuilder;
   final InstructionInjectionStore? instructionInjectionStore;
   final WorldBookStore? worldBookStore;
   final ProactiveCareDecisionSender decisionSender;
@@ -314,12 +321,19 @@ class ProactiveCareMessageFlow {
     );
     if (persona.isNotEmpty) systemBlocks.add(persona);
 
-    final store = memoryStore;
-    if (assistant.enableMemory && store != null) {
+    if (assistant.enableMemory) {
       try {
-        final block = ProactiveCareService.buildMemoriesBlock(
-          await store.getForAssistant(assistant.id),
-        );
+        String block = '';
+        if (memoryContextBuilder != null) {
+          block = (await memoryContextBuilder!(assistant)).trim();
+        } else {
+          final store = memoryStore;
+          if (store != null) {
+            block = ProactiveCareService.buildMemoriesBlock(
+              await store.getForAssistant(assistant.id),
+            );
+          }
+        }
         if (block.isNotEmpty) systemBlocks.add(block);
       } catch (e) {
         debugPrint('[ProactiveCare] Memory injection failed: $e');
@@ -493,16 +507,20 @@ class ProactiveCareMessageFlow {
       now: now,
     );
     String memoriesBlock = '';
-    {
-      final store = memoryStore;
-      if (assistant.enableMemory && store != null) {
-        try {
-          memoriesBlock = ProactiveCareService.buildMemoriesBlock(
-            await store.getForAssistant(assistant.id),
-          );
-        } catch (e) {
-          debugPrint('[ProactiveCare] Decision memories load failed: $e');
+    if (assistant.enableMemory) {
+      try {
+        if (memoryContextBuilder != null) {
+          memoriesBlock = (await memoryContextBuilder!(assistant)).trim();
+        } else {
+          final store = memoryStore;
+          if (store != null) {
+            memoriesBlock = ProactiveCareService.buildMemoriesBlock(
+              await store.getForAssistant(assistant.id),
+            );
+          }
         }
+      } catch (e) {
+        debugPrint('[ProactiveCare] Decision memories load failed: $e');
       }
     }
 

@@ -60,6 +60,7 @@ import '../utils/multimodal_input_utils.dart';
 import '../../utils/sandbox_path_resolver.dart';
 import '../../utils/kelivo_file_uri.dart';
 import '../models/memory_entry.dart';
+import '../models/thought_entry.dart';
 import '../models/user_profile_field.dart';
 import 'app_database.dart';
 import 'media_repository.dart';
@@ -11293,18 +11294,72 @@ FROM json_each(?2) s WHERE NOT EXISTS (
   // —— Memory system V1 read path (§13.3) ——
 
   /// Read one consistent set of inputs for prompt injection and usage caching.
-  Future<({List<UserProfileField> profile, List<MemoryEntry> memories})>
+  Future<
+    ({
+      List<UserProfileField> profile,
+      List<MemoryEntry> memories,
+      List<MemoryEntry> selfMemories,
+      List<ThoughtEntry> thoughts,
+    })
+  >
   readMemorySnapshotData({
     required String assistantId,
     required bool includeUserProfile,
-  }) => _db.transaction(
-    () async => (
+  }) => _db.transaction(() async {
+    final all = await queryVisibleMemories(assistantId: assistantId);
+    final self = all.where((e) => e.type == MemoryType.experience).toList()
+      ..sort((a, b) {
+        final byUpdated = b.updatedAt.compareTo(a.updatedAt);
+        if (byUpdated != 0) return byUpdated;
+        return a.id.compareTo(b.id);
+      });
+    return (
       profile: includeUserProfile
           ? await readProfileFields()
           : const <UserProfileField>[],
-      memories: await queryVisibleMemories(assistantId: assistantId),
-    ),
-  );
+      memories: all.where((e) => e.type != MemoryType.experience).toList(),
+      selfMemories: self.length > 5 ? self.sublist(0, 5) : self,
+      thoughts: await queryOpenThoughts(assistantId: assistantId, limit: 3),
+    );
+  });
+
+  /// Tide v2: open thoughts of one assistant, earliest review due first.
+  Future<List<ThoughtEntry>> queryOpenThoughts({
+    required String assistantId,
+    int limit = 3,
+  }) async {
+    final rows = await _db
+        .customSelect(
+          'SELECT payload FROM extension_entity_rows '
+          "WHERE kind = 'thought' AND owner_id = ?;",
+          variables: [Variable<String>(assistantId)],
+          readsFrom: {_db.extensionEntityRows},
+        )
+        .get();
+    final open = <ThoughtEntry>[];
+    for (final row in rows) {
+      try {
+        final payload = (jsonDecode(row.read<String>('payload')) as Map)
+            .cast<String, dynamic>();
+        final entry = ThoughtEntry.fromPayload(
+          payload,
+          assistantId: assistantId,
+        );
+        if (entry.status == ThoughtStatus.open) open.add(entry);
+      } catch (_) {
+        // A malformed thought row must never break memory injection.
+      }
+    }
+    open.sort((a, b) {
+      final aDue = a.nextReviewAt ?? a.createdAt;
+      final bDue = b.nextReviewAt ?? b.createdAt;
+      final byDue = aDue.compareTo(bDue);
+      if (byDue != 0) return byDue;
+      return a.id.compareTo(b.id);
+    });
+    if (limit < 0) return const <ThoughtEntry>[];
+    return open.length > limit ? open.sublist(0, limit) : open;
+  }
 
   /// Visible memories for [assistantId]: `status='active'` (unless
   /// [includeArchived]) and `(scope='global' OR (scope='assistant' AND
@@ -11322,7 +11377,7 @@ FROM json_each(?2) s WHERE NOT EXISTS (
       ..._memoryVisibilityVariables(assistantId),
     ];
     if (!includeArchived) {
-      clauses.add("status = 'active'");
+      clauses.add("status IN ('active', 'cold')");
     }
     if (type != null) {
       clauses.add('type = ?');
@@ -11357,7 +11412,8 @@ FROM json_each(?2) s WHERE NOT EXISTS (
     final rows = await _db
         .customSelect(
           'SELECT type, COUNT(*) AS count FROM memory_entry_rows '
-          "WHERE status = 'active' AND ${_memoryVisibilitySql(assistantId)} "
+          "WHERE status IN ('active', 'cold') "
+          'AND ${_memoryVisibilitySql(assistantId)} '
           'GROUP BY type;',
           variables: _memoryVisibilityVariables(assistantId),
           readsFrom: {_db.memoryEntryRows},
@@ -11403,7 +11459,7 @@ FROM json_each(?2) s WHERE NOT EXISTS (
     }
 
     final clauses = <String>[
-      "status = 'active'",
+      "status IN ('active', 'cold')",
       _memoryVisibilitySql(assistantId),
     ];
     final variables = <Variable<Object>>[
@@ -11449,7 +11505,7 @@ FROM json_each(?2) s WHERE NOT EXISTS (
 
     // Variable order must match `?` appearance: SELECT hits, then WHERE.
     final clauses = <String>[
-      "status = 'active'",
+      "status IN ('active', 'cold')",
       _memoryVisibilitySql(assistantId),
     ];
     final variables = <Variable<Object>>[
@@ -11511,7 +11567,7 @@ FROM json_each(?2) s WHERE NOT EXISTS (
     final rows = await _db
         .customSelect(
           'SELECT payload FROM memory_entry_rows '
-          "WHERE status = 'active' "
+          "WHERE status IN ('active', 'cold') "
           'AND ${_memoryVisibilitySql(assistantId)} '
           'AND type = ? '
           'AND content_normalized = ? '
@@ -11555,7 +11611,7 @@ FROM json_each(?2) s WHERE NOT EXISTS (
     final clauses = <String>[];
     final variables = <Variable<Object>>[];
     if (!includeArchived) {
-      clauses.add("status = 'active'");
+      clauses.add("status IN ('active', 'cold')");
     }
     if (type != null) {
       clauses.add('type = ?');
@@ -11591,7 +11647,7 @@ FROM json_each(?2) s WHERE NOT EXISTS (
     final clauses = <String>[];
     final variables = <Variable<Object>>[];
     if (!includeArchived) {
-      clauses.add("status = 'active'");
+      clauses.add("status IN ('active', 'cold')");
     }
     if (type != null) {
       clauses.add('type = ?');
@@ -11877,7 +11933,7 @@ WHERE m.role = 'user' AND (
     final rows = await _db
         .customSelect(
           'SELECT id FROM memory_entry_rows '
-          "WHERE status = 'active' "
+          "WHERE status IN ('active', 'cold') "
           'AND ${_memoryVisibilitySql(assistantId)} '
           'AND id IN ($placeholders);',
           variables: [

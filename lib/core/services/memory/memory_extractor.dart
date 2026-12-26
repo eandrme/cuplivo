@@ -8,6 +8,10 @@ class MemoryExtractedItem {
     required this.type,
     required this.content,
     this.scopeAttr,
+    this.valence,
+    this.arousal,
+    this.importance,
+    this.pinned = false,
   });
 
   final MemoryType type;
@@ -16,6 +20,12 @@ class MemoryExtractedItem {
   /// Raw `scope` attribute from the model (`global` / `assistant`), if any.
   /// Only honoured when write policy is `toolDefault*` (§4.3 / §12.5).
   final String? scopeAttr;
+
+  /// Tide v2 optional affect metadata. Null means the model did not supply it.
+  final double? valence;
+  final double? arousal;
+  final double? importance;
+  final bool pinned;
 }
 
 /// Extract parse outcome.
@@ -57,6 +67,29 @@ abstract final class MemoryExtractor {
     r'''scope\s*=\s*["'](global|assistant)["']''',
     caseSensitive: false,
   );
+  static final RegExp _valenceAttrRe = RegExp(
+    r'''valence\s*=\s*["']([^"']+)["']''',
+    caseSensitive: false,
+  );
+  static final RegExp _arousalAttrRe = RegExp(
+    r'''arousal\s*=\s*["']([^"']+)["']''',
+    caseSensitive: false,
+  );
+  static final RegExp _importanceAttrRe = RegExp(
+    r'''importance\s*=\s*["']([^"']+)["']''',
+    caseSensitive: false,
+  );
+  static final RegExp _pinnedAttrRe = RegExp(
+    r'''pinned\s*=\s*["'](true|false)["']''',
+    caseSensitive: false,
+  );
+
+  static double? _attrDouble(RegExp re, String attrs) {
+    final raw = re.firstMatch(attrs)?.group(1);
+    if (raw == null) return null;
+    final value = double.tryParse(raw.trim());
+    return value?.isFinite == true ? value : null;
+  }
 
   static String resolveTemplate({
     required MemoryPromptLang lang,
@@ -130,11 +163,20 @@ abstract final class MemoryExtractor {
         continue;
       }
       final scopeMatch = _scopeAttrRe.firstMatch(attrs);
+      final valence = _attrDouble(_valenceAttrRe, attrs);
+      final arousal = _attrDouble(_arousalAttrRe, attrs);
+      final importance = _attrDouble(_importanceAttrRe, attrs);
+      final pinned =
+          _pinnedAttrRe.firstMatch(attrs)?.group(1)?.toLowerCase() == 'true';
       items.add(
         MemoryExtractedItem(
           type: type,
           content: body,
           scopeAttr: scopeMatch?.group(1)?.toLowerCase(),
+          valence: valence?.clamp(-1.0, 1.0).toDouble(),
+          arousal: arousal?.clamp(0.0, 1.0).toDouble(),
+          importance: importance?.clamp(0.0, 1.0).toDouble(),
+          pinned: pinned,
         ),
       );
     }

@@ -86,7 +86,7 @@ void main() {
       ];
 
       final totals = <MemoryType, int>{
-        for (final t in MemoryType.values)
+        for (final t in MemoryType.userTypes)
           t: entries.where((e) => e.type == t).length,
       };
 
@@ -254,11 +254,11 @@ void main() {
     for (final fullTypes in [
       {MemoryType.voice},
       {MemoryType.voice, MemoryType.instruction},
-      MemoryType.values.toSet(),
+      MemoryType.userTypes.toSet(),
     ]) {
       test('full injection bypasses limits only for $fullTypes', () {
         final entries = [
-          for (final type in MemoryType.values)
+          for (final type in MemoryType.userTypes)
             for (var i = 0; i < 101; i++)
               _entry(
                 id: '${type.name}_$i',
@@ -268,7 +268,7 @@ void main() {
                 updatedAt: DateTime(2026, 1, 1).add(Duration(days: i)),
               ),
         ];
-        final totals = {for (final type in MemoryType.values) type: 101};
+        final totals = {for (final type in MemoryType.userTypes) type: 101};
         final block = MemoryBlockBuilder.buildMemoryBlock(
           visible: entries,
           totalByType: totals,
@@ -276,7 +276,7 @@ void main() {
           maxItems: 2,
           fullInjectionTypes: fullTypes,
         );
-        for (final type in MemoryType.values) {
+        for (final type in MemoryType.userTypes) {
           if (fullTypes.contains(type)) {
             expect(block, contains('<user_memory type="${type.name}">'));
             expect(block, contains('${type.name} entry 0\n'));

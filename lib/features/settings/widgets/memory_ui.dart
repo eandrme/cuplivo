@@ -33,10 +33,13 @@ String memoryTypeLabel(AppLocalizations l10n, MemoryType type) {
       return l10n.memoryEntryTypeVoice;
     case MemoryType.instruction:
       return l10n.memoryEntryTypeInstruction;
+    case MemoryType.experience:
+      return l10n.localeName.startsWith('zh') ? '经历' : 'Experience';
   }
 }
 
 String memorySourceLabel(AppLocalizations l10n, MemorySource source) {
+  final zh = l10n.localeName.startsWith('zh');
   switch (source) {
     case MemorySource.manual:
       return l10n.memoryEntrySourceManual;
@@ -46,6 +49,12 @@ String memorySourceLabel(AppLocalizations l10n, MemorySource source) {
       return l10n.memoryEntrySourceExtracted;
     case MemorySource.distilled:
       return l10n.memoryEntrySourceDistilled;
+    case MemorySource.offline:
+      return zh ? '自由时间' : 'Free time';
+    case MemorySource.thought:
+      return zh ? '念头' : 'Thought';
+    case MemorySource.legacy:
+      return zh ? '旧记忆' : 'Legacy';
   }
 }
 
@@ -59,6 +68,8 @@ Color memoryTypeColor(ColorScheme cs, MemoryType type) {
       return cs.secondary;
     case MemoryType.instruction:
       return cs.error;
+    case MemoryType.experience:
+      return cs.primaryContainer;
   }
 }
 
@@ -1344,7 +1355,7 @@ class _MemoryEntryEditFormState extends State<MemoryEntryEditForm> {
         spacing: 8,
         runSpacing: 8,
         children: [
-          for (final t in MemoryType.values)
+          for (final t in MemoryType.userTypes)
             MemorySelectChip(
               label: memoryTypeLabel(l10n, t),
               selected: _type == t,
@@ -1625,7 +1636,7 @@ class MemoryEntryCard extends StatelessWidget {
   Future<void> _showContextMenu(BuildContext context, Offset global) async {
     final l10n = AppLocalizations.of(context)!;
     final items = <DesktopContextMenuItem>[
-      if (entry.status == MemoryStatus.active)
+      if (entry.isVisible)
         DesktopContextMenuItem(
           icon: Lucide.Bookmark,
           label: l10n.memoryEntryActionArchive,

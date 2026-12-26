@@ -631,11 +631,17 @@ class MemoryEntryRows extends Table {
   TextColumn get assistantId => text().nullable()();
   TextColumn get type => text().check(
     // ignore: recursive_getters
-    type.isIn(const ['identity', 'workflow', 'voice', 'instruction']),
+    type.isIn(const [
+      'identity',
+      'workflow',
+      'voice',
+      'instruction',
+      'experience',
+    ]),
   )();
   TextColumn get status => text().check(
     // ignore: recursive_getters
-    status.isIn(const ['active', 'archived']),
+    status.isIn(const ['active', 'cold', 'archived']),
   )();
   TextColumn get content => text()();
   TextColumn get contentNormalized => text()();
@@ -869,14 +875,16 @@ class AppDatabase extends _$AppDatabase {
   // schema 4 was never published. Schema 6 adds media creation records.
   // Schema 7 indexes generation runs by target revision. Schema 8 adds the
   // usage ledger and a message time index. Schema 9 records media generation usage.
+  // Schema 10 widens memory_entry_rows to Tide's `experience` memories and
+  // `cold` strength state.
   // Every version outside
   // [publishedSchemaVersions] belongs to an unpublished or future format and
   // is rejected.
-  static const currentSchemaVersion = 9;
+  static const currentSchemaVersion = 10;
 
   /// Every schema that has ever shipped. A file at any of these can be
   /// upgraded by `SchemaMigrations`; anything else is rejected outright.
-  static const publishedSchemaVersions = <int>{1, 2, 3, 5, 6, 7, 8, 9};
+  static const publishedSchemaVersions = <int>{1, 2, 3, 5, 6, 7, 8, 9, 10};
 
   /// Whether a live application connection may use a file as-is: either freshly
   /// created (0) or already at the current schema.
@@ -1289,6 +1297,11 @@ FROM probe;
         schema.usageDayRows.videoSeconds,
       );
       await _recreateDerivedObjects(m, [schema.idxUsageMediaRequest]);
+    },
+    from9To10: (m, schema) async {
+      // Tide memory v2: widen the two CHECK constraints. SQLite cannot alter a
+      // CHECK in place, so drift rebuilds the table and copies every row.
+      await m.alterTable(TableMigration(memoryEntryRows));
     },
   );
 

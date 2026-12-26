@@ -1712,6 +1712,9 @@ class HomePageController extends ChangeNotifier {
         // screen the user just opened.
         unawaited(_viewModel.deliverDueProactiveCare());
       }
+      // Tide free time is app-local and needs no native alarm; catching up on
+      // startup and on every resume is its whole schedule.
+      _viewModel.startTideFreeTime();
     } finally {
       _startupNewEntry = null;
       _startupConversationPending = false;
@@ -4832,6 +4835,9 @@ class HomePageController extends ChangeNotifier {
       // conversation cache, the catch-up found no candidates, and nothing
       // retried afterwards because the chat was never resumed again.
       unawaited(_recoverProactiveCareOnResume());
+      _viewModel.startTideFreeTime();
+    } else if (state == AppLifecycleState.paused) {
+      _viewModel.stopTideFreeTime();
     }
   }
 

@@ -10652,8 +10652,13 @@ class $MemoryEntryRowsTable extends MemoryEntryRows
     'type',
     aliasedName,
     false,
-    check: () =>
-        type.isIn(const ['identity', 'workflow', 'voice', 'instruction']),
+    check: () => type.isIn(const [
+      'identity',
+      'workflow',
+      'voice',
+      'instruction',
+      'experience',
+    ]),
     type: DriftSqlType.string,
     requiredDuringInsert: true,
   );
@@ -10663,7 +10668,7 @@ class $MemoryEntryRowsTable extends MemoryEntryRows
     'status',
     aliasedName,
     false,
-    check: () => status.isIn(const ['active', 'archived']),
+    check: () => status.isIn(const ['active', 'cold', 'archived']),
     type: DriftSqlType.string,
     requiredDuringInsert: true,
   );

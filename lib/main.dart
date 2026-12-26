@@ -76,6 +76,8 @@ import 'core/services/backup/backup_secure_password_store.dart';
 import 'core/services/backup/backup_partials.dart';
 import 'core/services/memory/memory_pipeline.dart';
 import 'core/services/memory/memory_repository.dart';
+import 'core/services/thoughts/thought_repository.dart';
+import 'core/services/thoughts/tide_state_store.dart';
 import 'core/providers/s3_backup_provider.dart';
 import 'core/providers/backup_reminder_provider.dart';
 import 'core/providers/hotkey_provider.dart';
@@ -1394,6 +1396,16 @@ class MyApp extends StatelessWidget {
         ),
         Provider<ExtensionEntityStore>.value(
           value: databaseLease.extensionEntityStore,
+        ),
+        Provider<TideStateStore>(
+          create: (ctx) => TideStateStore(ctx.read<ExtensionEntityStore>()),
+        ),
+        Provider<ThoughtRepository>(
+          create: (ctx) => ThoughtRepository(
+            store: ctx.read<ExtensionEntityStore>(),
+            memories: ctx.read<MemoryProviderV2>().repository,
+            state: ctx.read<TideStateStore>(),
+          ),
         ),
         if (WorkspaceChannel.isSupportedPlatform)
           ChangeNotifierProvider(

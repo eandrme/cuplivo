@@ -2,11 +2,36 @@ import 'dart:math';
 
 enum MemoryScope { global, assistant }
 
-enum MemoryType { identity, workflow, voice, instruction }
+enum MemoryType {
+  identity,
+  workflow,
+  voice,
+  instruction,
+  experience;
 
-enum MemoryStatus { active, archived }
+  /// User-facing memory categories. `experience` belongs to an assistant's
+  /// own life (free time, resolved thoughts) and is never a user memory type.
+  static const List<MemoryType> userTypes = <MemoryType>[
+    identity,
+    workflow,
+    voice,
+    instruction,
+  ];
 
-enum MemorySource { manual, tool, extracted, distilled }
+  bool get isSelf => this == MemoryType.experience;
+}
+
+enum MemoryStatus { active, cold, archived }
+
+enum MemorySource {
+  manual,
+  tool,
+  extracted,
+  distilled,
+  offline,
+  thought,
+  legacy,
+}
 
 class MemoryEntry {
   final String id;
@@ -18,6 +43,19 @@ class MemoryEntry {
   final MemorySource source;
   final List<String> relatedIds;
   final List<String> migrationIds;
+
+  /// Affective metadata (Tide memory v2). Unknown values stay at the neutral
+  /// defaults rather than being invented.
+  final double valence;
+  final double arousal;
+  final double importance;
+  final bool affectKnown;
+
+  /// Lived strength in 0..1, decayed by the daily maintenance pass.
+  final double strength;
+  final DateTime? lastDecayAt;
+  final String? archiveReason;
+  final bool pinned;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -31,9 +69,20 @@ class MemoryEntry {
     this.source = MemorySource.manual,
     this.relatedIds = const <String>[],
     this.migrationIds = const <String>[],
+    this.valence = 0.0,
+    this.arousal = 0.3,
+    this.importance = 0.0,
+    this.affectKnown = false,
+    this.strength = 1.0,
+    this.lastDecayAt,
+    this.archiveReason,
+    this.pinned = false,
     required this.createdAt,
     required this.updatedAt,
   });
+
+  /// True for active and cold entries: both still take part in injection.
+  bool get isVisible => status != MemoryStatus.archived;
 
   MemoryEntry copyWith({
     String? id,
@@ -45,9 +94,19 @@ class MemoryEntry {
     MemorySource? source,
     List<String>? relatedIds,
     List<String>? migrationIds,
+    double? valence,
+    double? arousal,
+    double? importance,
+    bool? affectKnown,
+    double? strength,
+    DateTime? lastDecayAt,
+    String? archiveReason,
+    bool? pinned,
     DateTime? createdAt,
     DateTime? updatedAt,
     bool clearAssistantId = false,
+    bool clearLastDecayAt = false,
+    bool clearArchiveReason = false,
   }) => MemoryEntry(
     id: id ?? this.id,
     scope: scope ?? this.scope,
@@ -58,6 +117,16 @@ class MemoryEntry {
     source: source ?? this.source,
     relatedIds: relatedIds ?? this.relatedIds,
     migrationIds: migrationIds ?? this.migrationIds,
+    valence: valence ?? this.valence,
+    arousal: arousal ?? this.arousal,
+    importance: importance ?? this.importance,
+    affectKnown: affectKnown ?? this.affectKnown,
+    strength: strength ?? this.strength,
+    lastDecayAt: clearLastDecayAt ? null : (lastDecayAt ?? this.lastDecayAt),
+    archiveReason: clearArchiveReason
+        ? null
+        : (archiveReason ?? this.archiveReason),
+    pinned: pinned ?? this.pinned,
     createdAt: createdAt ?? this.createdAt,
     updatedAt: updatedAt ?? this.updatedAt,
   );
@@ -72,12 +141,22 @@ class MemoryEntry {
     'source': sourceToString(source),
     'relatedIds': relatedIds,
     if (migrationIds.isNotEmpty) 'migrationIds': migrationIds,
+    'valence': valence,
+    'arousal': arousal,
+    'importance': importance,
+    'affectKnown': affectKnown,
+    'strength': strength,
+    if (lastDecayAt != null) 'lastDecayAt': lastDecayAt!.microsecondsSinceEpoch,
+    if (archiveReason != null) 'archiveReason': archiveReason,
+    'pinned': pinned,
     'createdAt': createdAt.microsecondsSinceEpoch,
     'updatedAt': updatedAt.microsecondsSinceEpoch,
   };
 
   static MemoryEntry fromPayload(Map<String, dynamic> json) {
     final scope = scopeFromString(json['scope'] as String);
+    final lastDecayRaw = json['lastDecayAt'];
+    final archiveRaw = json['archiveReason'];
     return MemoryEntry(
       id: json['id'] as String,
       scope: scope,
@@ -90,6 +169,16 @@ class MemoryEntry {
           (json['relatedIds'] as List?)?.cast<String>() ?? const <String>[],
       migrationIds:
           (json['migrationIds'] as List?)?.cast<String>() ?? const <String>[],
+      valence: _number(json['valence'], 0.0),
+      arousal: _number(json['arousal'], 0.3),
+      importance: _number(json['importance'], 0.0),
+      affectKnown: json['affectKnown'] == true,
+      strength: _number(json['strength'], 1.0),
+      lastDecayAt: lastDecayRaw is num
+          ? DateTime.fromMicrosecondsSinceEpoch(lastDecayRaw.toInt())
+          : null,
+      archiveReason: archiveRaw is String ? archiveRaw : null,
+      pinned: json['pinned'] == true,
       createdAt: DateTime.fromMicrosecondsSinceEpoch(
         (json['createdAt'] as num).toInt(),
       ),
@@ -97,6 +186,11 @@ class MemoryEntry {
         (json['updatedAt'] as num).toInt(),
       ),
     );
+  }
+
+  static double _number(Object? value, double fallback) {
+    if (value is num) return value.toDouble();
+    return fallback;
   }
 
   /// Trim, collapse every whitespace run to a single space, then lowercase.
@@ -145,6 +239,8 @@ class MemoryEntry {
         return 'voice';
       case MemoryType.instruction:
         return 'instruction';
+      case MemoryType.experience:
+        return 'experience';
     }
   }
 
@@ -158,6 +254,8 @@ class MemoryEntry {
         return MemoryType.voice;
       case 'instruction':
         return MemoryType.instruction;
+      case 'experience':
+        return MemoryType.experience;
       default:
         throw FormatException('Unknown MemoryType: $value');
     }
@@ -167,6 +265,8 @@ class MemoryEntry {
     switch (status) {
       case MemoryStatus.active:
         return 'active';
+      case MemoryStatus.cold:
+        return 'cold';
       case MemoryStatus.archived:
         return 'archived';
     }
@@ -176,6 +276,8 @@ class MemoryEntry {
     switch (value) {
       case 'active':
         return MemoryStatus.active;
+      case 'cold':
+        return MemoryStatus.cold;
       case 'archived':
         return MemoryStatus.archived;
       default:
@@ -193,6 +295,12 @@ class MemoryEntry {
         return 'extracted';
       case MemorySource.distilled:
         return 'distilled';
+      case MemorySource.offline:
+        return 'offline';
+      case MemorySource.thought:
+        return 'thought';
+      case MemorySource.legacy:
+        return 'legacy';
     }
   }
 
@@ -206,6 +314,12 @@ class MemoryEntry {
         return MemorySource.extracted;
       case 'distilled':
         return MemorySource.distilled;
+      case 'offline':
+        return MemorySource.offline;
+      case 'thought':
+        return MemorySource.thought;
+      case 'legacy':
+        return MemorySource.legacy;
       default:
         throw FormatException('Unknown MemorySource: $value');
     }

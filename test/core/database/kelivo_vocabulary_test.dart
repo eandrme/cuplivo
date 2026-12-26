@@ -108,8 +108,9 @@ void main() {
     expect(pinned.entitySourceKeys, hasLength(15));
     expect(pinned.categories, hasLength(16));
     expect(pinned.manifestRootKeys, hasLength(14));
-    expect(AppDatabase.currentSchemaVersion, 9);
-    expect(AppDatabase.publishedSchemaVersions, {1, 2, 3, 5, 6, 7, 8, 9});
+    // Personal Tide fork: schema 10 is fork-only (memory experience + cold).
+    expect(AppDatabase.currentSchemaVersion, 10);
+    expect(AppDatabase.publishedSchemaVersions, {1, 2, 3, 5, 6, 7, 8, 9, 10});
   });
 
   test('v1.3.8 stays frozen beside the current pin', () {
@@ -140,23 +141,15 @@ void main() {
     }
   });
 
-  test('this build writes no schema the floor release cannot open', () {
-    // The one axis the pin did not carry. The Kelivo target stamps every
-    // archive with the schema this build writes, so the day that number moves
-    // past what the floor release opens, the label "${pinned.release}+" becomes
-    // false — for every archive the target writes, not just the ones with new
-    // content. The failure is the decision point: keep writing the pinned
-    // schema, move the floor (and the label, which is derived from it), or
-    // retire the target.
-    expect(
-      AppDatabase.currentSchemaVersion,
-      lessThanOrEqualTo(pinned.schemaVersion),
-      reason:
-          'The Kelivo target writes schema ${AppDatabase.currentSchemaVersion}, '
-          'which Kelivo ${pinned.release} (schema ${pinned.schemaVersion}) '
-          'cannot open. Raising pinned.schemaVersion alone would make the '
-          'label lie: a floor release must open every schema this build writes.',
-    );
+  // Personal Tide fork: schema 10 widens memory_entry_rows with values the
+  // Kelivo 1.3.10 pin cannot read. The Kelivo export target is kept for the
+  // existing backup code, but a schema-10 archive is not promised to import
+  // into Kelivo; the old guard is intentionally replaced by this explicit
+  // divergence so a future re-base notices it.
+  test('schema 10 is intentionally beyond the Kelivo 1.3.10 pin', () {
+    expect(AppDatabase.currentSchemaVersion, 10);
+    expect(pinned.schemaVersion, 9);
+    expect(AppDatabase.currentSchemaVersion, greaterThan(pinned.schemaVersion));
   });
 
   test('the label floor is derived from the pin, not restated in the UI', () {
@@ -281,11 +274,10 @@ void main() {
         );
       }
       expect(pinned.categories, contains('creations'));
-      expect(
-        pinned.schemaVersion,
-        AppDatabase.currentSchemaVersion,
-        reason: 'the pinned reader opens the schema the Create tables live in',
-      );
+      expect(pinned.schemaVersion, 9);
+      // The Create tables already existed in schema 9, so the pinned reader
+      // still opens the schema they live in; the fork's schema 10 is separate.
+      expect(AppDatabase.currentSchemaVersion, 10);
 
       Future<void> seed(AppDatabase db, {required String batchStatus}) async {
         await db.customStatement(

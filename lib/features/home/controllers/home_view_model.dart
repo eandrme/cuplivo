@@ -36,6 +36,10 @@ import '../../../core/services/memory_store.dart';
 import '../../../core/services/logging/flutter_logger.dart';
 import '../../../core/services/model_spec/model_spec_resolver.dart';
 import '../../../core/services/memory/memory_pipeline.dart';
+import '../../../core/providers/memory_provider_v2.dart';
+import '../../../core/services/thoughts/thought_repository.dart';
+import '../../../core/services/thoughts/tide_state_store.dart';
+import '../../../core/services/tide/tide_free_time_service.dart';
 import '../../../core/services/memory/memory_prompts.dart';
 import '../../../core/services/memory/memory_trace.dart';
 import '../../../core/utils/token_estimator.dart';
@@ -346,6 +350,10 @@ class HomeViewModel extends ChangeNotifier {
 
   late final StreamSubscription<Set<String>> _removedImageSubscription;
   bool _disposed = false;
+  Timer? _tideFreeTimer;
+  bool _tideFreeActive = false;
+  bool _tideFreeRunning = false;
+  bool _tideSettledToday = false;
   Future<void>? _pendingGenerationShutdown;
   Future<void>? get pendingGenerationShutdown => _pendingGenerationShutdown;
 
@@ -389,6 +397,8 @@ class HomeViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _tideFreeTimer?.cancel();
+    _tideFreeTimer = null;
     _pendingGenerationShutdown = _chatActions.detach();
     _messageBuilderService.isDelegationActive = null;
     _removedImageSubscription.cancel();
@@ -671,6 +681,7 @@ class HomeViewModel extends ChangeNotifier {
     chatService: _chatService,
     settings: _contextProvider.read<SettingsProvider>(),
     memoryStore: MemoryStore(_contextProvider.read<BusinessPreferences>()),
+    memoryContextBuilder: _tideMemoryContext,
     instructionInjectionStore: InstructionInjectionStore(
       _contextProvider.read<BusinessPreferences>(),
     ),
@@ -769,6 +780,120 @@ class HomeViewModel extends ChangeNotifier {
           .toIso8601String();
       return extras;
     });
+  }
+
+  // ============================================================================
+  // Tide memory v2: local maintenance + app-local free time
+  // ============================================================================
+
+  /// Builds the full memory snapshot (profile + user memories + self memory +
+  /// open thoughts) for silent care/free-time requests. The chat path builds
+  /// the same snapshot through MessageBuilderService.
+  Future<String> _tideMemoryContext(Assistant assistant) async {
+    if (!_contextProvider.mounted) return '';
+    final settings = _contextProvider.read<SettingsProvider>();
+    final snapshot = await _messageBuilderService.currentMemorySnapshot(
+      assistant: assistant,
+      lang: settings.resolvedMemoryPromptLang,
+      settings: settings,
+    );
+    return snapshot?.prefix ?? '';
+  }
+
+  /// Starts the in-app free-time loop: an immediate catch-up, then one check a
+  /// minute while the app is in the foreground. There is no native alarm for
+  /// free time; if the app is closed, the next resume catches up once.
+  void startTideFreeTime() {
+    if (_disposed) return;
+    // Harnesses that mount the home page without the full app provider tree
+    // simply don't run free time; the real app always has these providers.
+    try {
+      _contextProvider.read<TideStateStore>();
+      _contextProvider.read<ThoughtRepository>();
+      _contextProvider.read<MemoryProviderV2>();
+    } catch (_) {
+      return;
+    }
+    _tideFreeActive = true;
+    unawaited(_ensureTideDailyMaintenance());
+    unawaited(_maybeRunTideFreeTime());
+    _tideFreeTimer ??= Timer.periodic(const Duration(minutes: 1), (_) {
+      unawaited(_maybeRunTideFreeTime());
+    });
+  }
+
+  void stopTideFreeTime() {
+    _tideFreeActive = false;
+    _tideFreeTimer?.cancel();
+    _tideFreeTimer = null;
+  }
+
+  Future<void> _ensureTideDailyMaintenance() async {
+    if (_tideSettledToday || _disposed || !_contextProvider.mounted) return;
+    try {
+      final now = DateTime.now();
+      final local = now.isUtc ? now.toLocal() : now;
+      final today =
+          '${local.year.toString().padLeft(4, '0')}-'
+          '${local.month.toString().padLeft(2, '0')}-'
+          '${local.day.toString().padLeft(2, '0')}';
+      final state = _contextProvider.read<TideStateStore>();
+      if (await state.readSettleDate() == today) {
+        _tideSettledToday = true;
+        return;
+      }
+      if (_disposed || !_contextProvider.mounted) return;
+      final memories = _contextProvider.read<MemoryProviderV2>().repository;
+      final thoughts = _contextProvider.read<ThoughtRepository>();
+      final counts = await memories.settle(now: now.toUtc());
+      final lowArousal = await thoughts.archiveLowArousal(now: now.toUtc());
+      await state.writeSettleDate(today);
+      _tideSettledToday = true;
+      debugPrint(
+        '[TideMemory] daily settle: updated=${counts['updated']} '
+        'cold=${counts['cold']} archived=${counts['archived']} '
+        'thoughts_archived=$lowArousal',
+      );
+    } catch (e, st) {
+      FlutterLogger.log(
+        '[TideMemory] daily maintenance failed: $e\n$st',
+        tag: 'HomeViewModel',
+      );
+    }
+  }
+
+  Future<void> _maybeRunTideFreeTime() async {
+    if (_disposed || !_tideFreeActive || _tideFreeRunning) return;
+    if (loadingConversationIds.isNotEmpty) return;
+    if (!_contextProvider.mounted) return;
+    _tideFreeRunning = true;
+    try {
+      final assistantProvider = _contextProvider.read<AssistantProvider>();
+      if (assistantProvider.chatAssistants.isEmpty) return;
+      final service = TideFreeTimeService(
+        chatService: _chatService,
+        settings: _contextProvider.read<SettingsProvider>(),
+        assistants: assistantProvider,
+        memoryRepository: _contextProvider.read<MemoryProviderV2>().repository,
+        thoughts: _contextProvider.read<ThoughtRepository>(),
+        state: _contextProvider.read<TideStateStore>(),
+        memoryContextBuilder: _tideMemoryContext,
+        userNickname: () => _contextProvider.read<UserProvider>().name,
+      );
+      final result = await service.maybeRun();
+      if (result != null) {
+        debugPrint(
+          '[TideFree] ${result.assistantId} tools=${result.toolCalls} '
+          'memories=${result.memoriesWritten} thoughts=${result.thoughtsWritten} '
+          'reviewed=${result.reviewed}'
+          '${result.error == null ? '' : ' error=${result.error}'}',
+        );
+      }
+    } catch (e, st) {
+      FlutterLogger.log('[TideFree] failed: $e\n$st', tag: 'HomeViewModel');
+    } finally {
+      _tideFreeRunning = false;
+    }
   }
 
   /// Re-arms every pending letter after the app came back to the foreground:

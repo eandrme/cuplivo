@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import '../../database/business_data.dart';
 import '../../models/memory_entry.dart';
@@ -71,9 +72,15 @@ class MemoryRepository extends JsonBlobStore<MemoryEntry> {
     required String content,
     required MemorySource source,
     List<String> relatedIds = const [],
+    double valence = 0.0,
+    double arousal = 0.3,
+    double importance = 0.0,
+    bool affectKnown = false,
+    bool pinned = false,
   }) {
     return runExclusive(() async {
       _validateScope(scope, assistantId);
+      _validateTypeScope(type, scope);
       final all = await readAll();
       final taken = {for (final entry in all) entry.id};
       final id = _newUniqueId(taken);
@@ -87,6 +94,11 @@ class MemoryRepository extends JsonBlobStore<MemoryEntry> {
         content: content,
         source: source,
         relatedIds: List<String>.of(relatedIds),
+        valence: valence.clamp(-1.0, 1.0).toDouble(),
+        arousal: arousal.clamp(0.0, 1.0).toDouble(),
+        importance: importance.clamp(0.0, 1.0).toDouble(),
+        affectKnown: affectKnown,
+        pinned: pinned,
         createdAt: now,
         updatedAt: now,
       );
@@ -108,6 +120,7 @@ class MemoryRepository extends JsonBlobStore<MemoryEntry> {
     return runExclusive(() async {
       for (final draft in drafts) {
         _validateScope(draft.scope, draft.assistantId);
+        _validateTypeScope(draft.type, draft.scope);
         if (draft.migrationId != null && draft.migrationId!.trim().isEmpty) {
           throw ArgumentError.value(
             draft.migrationId,
@@ -189,13 +202,26 @@ class MemoryRepository extends JsonBlobStore<MemoryEntry> {
     });
   }
 
-  Future<MemoryEntry?> updateContent(String id, String content) {
+  Future<MemoryEntry?> updateContent(
+    String id,
+    String content, {
+    double? valence,
+    double? arousal,
+    double? importance,
+    bool? affectKnown,
+    bool? pinned,
+  }) {
     return runExclusive(() async {
       final all = await readAll();
       final index = all.indexWhere((entry) => entry.id == id);
       if (index == -1) return null;
       final updated = all[index].copyWith(
         content: content,
+        valence: valence,
+        arousal: arousal,
+        importance: importance,
+        affectKnown: affectKnown,
+        pinned: pinned,
         updatedAt: DateTime.now().toUtc(),
       );
       all[index] = updated;
@@ -226,6 +252,13 @@ class MemoryRepository extends JsonBlobStore<MemoryEntry> {
     String? assistantId,
   }) {
     return runExclusive(() async {
+      final current = await readAll();
+      final currentIndex = current.indexWhere((entry) => entry.id == id);
+      if (currentIndex == -1) return null;
+      if (current[currentIndex].type == MemoryType.experience &&
+          scope != MemoryScope.assistant) {
+        throw ArgumentError('experience memories must stay assistant-scoped');
+      }
       if (scope == MemoryScope.global && assistantId != null) {
         throw ArgumentError.value(
           assistantId,
@@ -258,7 +291,7 @@ class MemoryRepository extends JsonBlobStore<MemoryEntry> {
 
   /// Soft-delete (model `memory_delete` / CONFLICT). Also strips reverse
   /// `relatedIds` references from every other entry in the same write (D-25).
-  Future<bool> archive(String id) {
+  Future<bool> archive(String id, {String reason = 'archived'}) {
     return runExclusive(() async {
       final all = await readAll();
       final index = all.indexWhere((entry) => entry.id == id);
@@ -270,6 +303,7 @@ class MemoryRepository extends JsonBlobStore<MemoryEntry> {
       }
       all[index] = all[index].copyWith(
         status: MemoryStatus.archived,
+        archiveReason: reason,
         updatedAt: DateTime.now().toUtc(),
       );
       _stripReverseRelatedIds(all, id);
@@ -283,13 +317,100 @@ class MemoryRepository extends JsonBlobStore<MemoryEntry> {
       final all = await readAll();
       final index = all.indexWhere((entry) => entry.id == id);
       if (index == -1) return false;
-      if (all[index].status == MemoryStatus.active) return true;
+      if (all[index].status == MemoryStatus.active &&
+          all[index].archiveReason == null) {
+        return true;
+      }
       all[index] = all[index].copyWith(
         status: MemoryStatus.active,
+        strength: 1.0,
+        lastDecayAt: null,
+        clearLastDecayAt: true,
+        clearArchiveReason: true,
         updatedAt: DateTime.now().toUtc(),
       );
       await writeAll(all);
       return true;
+    });
+  }
+
+  /// Explicit reinforcement (model `memory_reinforce` or the top hit of a
+  /// read-only search): raises strength and revives a cold entry.
+  Future<MemoryEntry?> reinforce(String id, {double delta = 0.1}) {
+    return runExclusive(() async {
+      final all = await readAll();
+      final index = all.indexWhere((entry) => entry.id == id);
+      if (index == -1) return null;
+      final entry = all[index];
+      if (entry.status == MemoryStatus.archived) return null;
+      final now = DateTime.now().toUtc();
+      final next = entry.copyWith(
+        strength: (entry.strength + delta).clamp(0.0, 1.0).toDouble(),
+        status: MemoryStatus.active,
+        clearArchiveReason: true,
+        lastDecayAt: now,
+        updatedAt: now,
+      );
+      all[index] = next;
+      await writeAll(all);
+      return next;
+    });
+  }
+
+  /// Daily Tide v2 decay. `identity`/`instruction`/pinned entries are exempt.
+  /// Strength decays as `exp(-days / tau)` with
+  /// `tau = 30 * (1 + 0.5*max(0,-V)) * (1 + 0.3*A) * (1 + I)`; entries older
+  /// than 7 days below 0.3 are archived, below 0.5 become cold. Valence and
+  /// arousal are deliberately left alone (no nightly affect drift).
+  Future<Map<String, int>> settle({DateTime? now}) {
+    return runExclusive(() async {
+      final stamp = (now ?? DateTime.now()).toUtc();
+      final all = await readAll();
+      var updated = 0;
+      var cold = 0;
+      var archived = 0;
+      for (var i = 0; i < all.length; i++) {
+        final entry = all[i];
+        if (entry.status == MemoryStatus.archived) continue;
+        if (entry.pinned ||
+            entry.type == MemoryType.identity ||
+            entry.type == MemoryType.instruction) {
+          continue;
+        }
+        final from = entry.lastDecayAt ?? entry.createdAt;
+        final decayDays = stamp.difference(from).inSeconds / 86400.0;
+        if (decayDays <= 0) continue;
+        final ageDays = stamp.difference(entry.createdAt).inSeconds / 86400.0;
+        final tau =
+            30.0 *
+            (1 + 0.5 * math.max(0.0, -entry.valence)) *
+            (1 + 0.3 * entry.arousal) *
+            (1 + entry.importance);
+        final nextStrength =
+            (entry.strength * math.exp(-decayDays / math.max(tau, 1.0)))
+                .clamp(0.0, 1.0)
+                .toDouble();
+        var nextStatus = MemoryStatus.active;
+        String? nextReason;
+        if (ageDays >= 7 && nextStrength < 0.3) {
+          nextStatus = MemoryStatus.archived;
+          nextReason = 'forgetting:strength<0.3';
+          archived++;
+        } else if (nextStrength < 0.5) {
+          nextStatus = MemoryStatus.cold;
+          cold++;
+        }
+        all[i] = entry.copyWith(
+          strength: nextStrength,
+          status: nextStatus,
+          archiveReason: nextReason,
+          clearArchiveReason: nextStatus != MemoryStatus.archived,
+          lastDecayAt: stamp,
+        );
+        updated++;
+      }
+      if (updated > 0) await writeAll(all);
+      return {'updated': updated, 'cold': cold, 'archived': archived};
     });
   }
 
@@ -427,6 +548,14 @@ class MemoryRepository extends JsonBlobStore<MemoryEntry> {
 
   static void _checkProfileAccess(bool Function()? canWrite) {
     if (canWrite?.call() == false) throw const UserProfileAccessRevoked();
+  }
+
+  /// `experience` is an assistant's own life memory; it is always
+  /// assistant-scoped. User memories may be global or assistant-scoped.
+  static void _validateTypeScope(MemoryType type, MemoryScope scope) {
+    if (type == MemoryType.experience && scope != MemoryScope.assistant) {
+      throw ArgumentError('experience memories must be assistant-scoped');
+    }
   }
 
   static void _validateScope(MemoryScope scope, String? assistantId) {

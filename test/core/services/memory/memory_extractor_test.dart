@@ -23,6 +23,25 @@ Here you go:
       expect(r.items[1].scopeAttr, 'assistant');
     });
 
+    test('parses optional affect, importance and pinned attributes', () {
+      const raw = '''
+<extracted>
+<item type="identity" valence="-0.4" arousal="0.7" importance="0.9" pinned="true">用户明确希望被记住的名字是阿澈。</item>
+<item type="voice" valence="nonsense" arousal="2">用户说话简短。</item>
+</extracted>
+''';
+      final r = MemoryExtractor.parse(raw);
+      expect(r.ok, isTrue);
+      expect(r.items, hasLength(2));
+      expect(r.items[0].valence, -0.4);
+      expect(r.items[0].arousal, 0.7);
+      expect(r.items[0].importance, 0.9);
+      expect(r.items[0].pinned, isTrue);
+      expect(r.items[1].valence, isNull);
+      expect(r.items[1].arousal, 1.0);
+      expect(r.items[1].pinned, isFalse);
+    });
+
     test('empty extracted is ok with zero items', () {
       expect(MemoryExtractor.parse('<extracted/>').ok, isTrue);
       expect(MemoryExtractor.parse('<extracted/>').items, isEmpty);

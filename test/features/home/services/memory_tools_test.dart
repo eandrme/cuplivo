@@ -163,6 +163,7 @@ void main() {
         'memory_update',
         'memory_edit',
         'memory_delete',
+        'memory_reinforce',
         'update_user_profile',
       ]);
 

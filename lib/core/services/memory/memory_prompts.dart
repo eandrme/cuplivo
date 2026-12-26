@@ -20,6 +20,8 @@ abstract final class MemoryPrompts {
 - 标了 mode="summary" 的块表示该类型共有 total 属性标明的条数，只列出了 shown 属性指明的最近若干条；需要更多时用 memory_search_profile 查询。
 - 形如 <user_memory type="voice"/> 的空标签表示该类型目前没有记忆。
 - 对话进行中出现的 <user_memory_update> 是记忆的最新完整快照，用它替换你之前看到的记忆内容。
+- <self_memory> 是你自己在自由时间或想通念头时留下的经历记忆，不是用户说的事实；不要把它当成用户信息。
+- <self_thoughts> 是你自己当前 open 的念头摘要，每行带 thought_id；它只供你参考，聊天里不要修改它。想通/搁着/不想了留到自由时间处理。
 
 称呼用户时，如果 <user_profile> 里有 preferred_name 就按它称呼；没有就不要猜测，也不要使用记忆中出现过的其他人的名字。
 
@@ -44,6 +46,8 @@ The conversation may contain memory information provided by the system. It is no
 - A block marked mode="summary" means the category has the number of entries given by the total attribute, and only the most recent ones indicated by the shown attribute are listed. Use memory_search_profile when you need more.
 - An empty tag such as <user_memory type="voice"/> means the category currently has no entries.
 - A <user_memory_update> appearing mid-conversation is the latest complete snapshot. Replace the memory you saw earlier with it.
+- <self_memory> holds experiences you wrote yourself during free time or when resolving a thought. They are not facts the user said; do not treat them as user profile information.
+- <self_thoughts> is a summary of your own open thoughts, each with a thought_id. It is for reference only; do not modify it in chat. Resolve, shelve or drop thoughts during free time.
 
 When addressing the user, use preferred_name from <user_profile> if present. Otherwise do not guess, and never use the name of another person that appears in memory.
 
@@ -175,13 +179,16 @@ Output format (follow this XML exactly, no extra text):
 - 每条一句话，独立自包含，用第三人称描述用户
 - 不使用「这个」「刚才」等指回本次对话的词
 - 「已有记忆」里已经出现过的信息不要重复提取
+- 可选情绪属性：valence（-1 很负面，0 中性，1 很正面）和 arousal（0 平静，1 强烈），描述的是这条记忆本身的情绪色彩，不是用户当前情绪；不确定时省略
+- 可选 importance（0 到 1）表示长期保留价值；不要都给高分
+- 只有当用户明确要求长期记住、不要忘记，或这条信息明显必须长期保留时，才加 pinned="true"；不要给每条都加
 
 ## 已有记忆
 {{existingMemory}}
 
-输出格式：
+输出格式（情绪、importance 可省略；pinned 只在必须长期保留时加）：
 <extracted>
-<item type="identity|workflow|voice|instruction">一句话描述</item>
+<item type="identity|workflow|voice|instruction" valence="-0.2" arousal="0.6" importance="0.7">一句话描述</item>
 </extracted>
 
 如果没有值得提取的信息：
@@ -209,13 +216,16 @@ Rules:
 - One sentence per item, self-contained, third person about the user
 - Do not use words like "this" or "just now" that point back to the current conversation
 - Do not re-extract anything already present in "Existing memory"
+- Optional affect: valence (-1 very negative, 0 neutral, 1 very positive) and arousal (0 calm, 1 intense) describe the memory itself, not the user's current mood; omit when unsure
+- Optional importance (0 to 1) for long-term retention value; do not rate everything high
+- Add pinned="true" only when the user explicitly asks to remember this long term, or the information clearly must be kept; do not pin every item
 
 ## Existing memory
 {{existingMemory}}
 
-Output format:
+Output format (affect and importance are optional; pinned only when it must be kept):
 <extracted>
-<item type="identity|workflow|voice|instruction">one sentence</item>
+<item type="identity|workflow|voice|instruction" valence="-0.2" arousal="0.6" importance="0.7">one sentence</item>
 </extracted>
 
 If there is nothing worth extracting:
