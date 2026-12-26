@@ -449,6 +449,61 @@ void main() {
     }
   });
 
+  test('schema 9 memory rows survive the schema 10 CHECK rebuild', () async {
+    final file = databasePath();
+    final legacy = GeneratedHelper().databaseForVersion(
+      NativeDatabase(file),
+      9,
+    );
+    try {
+      await legacy.customStatement('PRAGMA user_version = 9');
+      await legacy.customStatement('''
+        INSERT INTO memory_entry_rows
+          (id, sort_order, scope, assistant_id, type, status, content,
+           content_normalized, entry_created_at, entry_updated_at, payload,
+           updated_at)
+        VALUES ('mem_keep0001', 0, 'global', NULL, 'identity', 'active',
+          '用户住在杭州。', '用户住在杭州。', 1, 2,
+          '{"id":"mem_keep0001","scope":"global","assistantId":null,"type":"identity","status":"active","content":"用户住在杭州。","source":"manual","relatedIds":[],"createdAt":1,"updatedAt":2}',
+          2)
+      ''');
+    } finally {
+      await legacy.close();
+    }
+    final outcome = await SchemaMigrations.upgradeFileInPlace(file);
+    expect(outcome.upgraded, isTrue);
+    final db = AppDatabase.open(file: file);
+    try {
+      final rows = await db
+          .customSelect('SELECT * FROM memory_entry_rows;')
+          .get();
+      expect(rows, hasLength(1));
+      expect(rows.single.read<String>('id'), 'mem_keep0001');
+      expect(rows.single.read<String>('content'), '用户住在杭州。');
+      // The widened CHECK accepts Tide's new enum values after the rebuild.
+      await db.customStatement('''
+        INSERT INTO memory_entry_rows
+          (id, sort_order, scope, assistant_id, type, status, content,
+           content_normalized, entry_created_at, entry_updated_at, payload,
+           updated_at)
+        VALUES ('mem_new0001', 0, 'assistant', 'a1', 'experience', 'cold',
+          '我在自由时间想起夏天。', '我在自由时间想起夏天。', 3, 4,
+          '{"id":"mem_new0001","scope":"assistant","assistantId":"a1","type":"experience","status":"cold","content":"我在自由时间想起夏天。","source":"offline","relatedIds":[],"createdAt":3,"updatedAt":4}',
+          4)
+      ''');
+      final after = await db
+          .customSelect(
+            'SELECT * FROM memory_entry_rows WHERE id = ?;',
+            variables: [Variable<String>('mem_new0001')],
+          )
+          .getSingle();
+      expect(after.read<String>('type'), 'experience');
+      expect(after.read<String>('status'), 'cold');
+    } finally {
+      await db.close();
+    }
+  });
+
   test('upgrading is idempotent and does not rewrite a current file', () async {
     final file = await createV1Database();
     await SchemaMigrations.upgradeFileInPlace(file);

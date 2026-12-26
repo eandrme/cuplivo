@@ -148,22 +148,23 @@ class MemoryProviderV2 extends ChangeNotifier {
     MemoryType? type,
     bool includeArchived = false,
     int limit = 200,
-  }) {
-    if (acrossAll) {
-      return chatRepository.searchAllMemories(
-        tokens: tokens,
-        type: type,
-        includeArchived: includeArchived,
-        limit: limit,
-      );
-    }
-    return chatRepository.searchMemories(
-      assistantId: assistantId,
-      tokens: tokens,
-      type: type,
-      matchAll: true,
-      limit: limit,
-    );
+  }) async {
+    final results = acrossAll
+        ? await chatRepository.searchAllMemories(
+            tokens: tokens,
+            type: type,
+            includeArchived: includeArchived,
+            limit: limit,
+          )
+        : await chatRepository.searchMemories(
+            assistantId: assistantId,
+            tokens: tokens,
+            type: type,
+            matchAll: true,
+            limit: limit,
+          );
+    // Self memory stays out of the user-facing memory pages and their search.
+    return results.where((entry) => !entry.type.isSelf).toList(growable: false);
   }
 
   Future<MemoryEntry> create({

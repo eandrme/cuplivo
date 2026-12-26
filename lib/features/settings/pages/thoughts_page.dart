@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../../core/models/assistant.dart';
+import '../../../core/models/memory_entry.dart';
 import '../../../core/models/thought_entry.dart';
 import '../../../core/providers/assistant_provider.dart';
+import '../../../core/providers/memory_provider_v2.dart';
 import '../../../core/services/thoughts/thought_repository.dart';
 import '../../../core/services/thoughts/tide_state_store.dart';
 
@@ -23,6 +25,7 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
   List<ThoughtEntry> _open = const [];
   List<ThoughtEntry> _archive = const [];
   List<ThoughtEntry> _pocket = const [];
+  List<MemoryEntry> _selfMemories = const [];
   bool _freeEnabled = true;
   bool _loading = true;
 
@@ -50,16 +53,28 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
         _open = const [];
         _archive = const [];
         _pocket = const [];
+        _selfMemories = const [];
         _loading = false;
       });
       return;
     }
     final repo = context.read<ThoughtRepository>();
+    final memoryRepository = context.read<MemoryProviderV2>().repository;
     final freeEnabled = await context.read<TideStateStore>().readFreeEnabled();
     try {
       final open = await repo.openForAssistant(assistantId);
       final all = await repo.listForAssistant(assistantId);
       final pocket = await repo.pocketFor(assistantId);
+      final self =
+          (await memoryRepository.readAll())
+              .where(
+                (m) =>
+                    m.type.isSelf &&
+                    m.assistantId == assistantId &&
+                    m.isVisible,
+              )
+              .toList()
+            ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
       if (!mounted) return;
       setState(() {
         _open = open;
@@ -67,6 +82,7 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
             .where((t) => t.status != ThoughtStatus.open)
             .toList(growable: false);
         _pocket = pocket;
+        _selfMemories = self;
         _freeEnabled = freeEnabled;
         _loading = false;
       });
@@ -274,6 +290,12 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
               _empty(context, '还没有处理过的念头。')
             else
               for (final t in _archive) _archiveCard(context, t),
+            const SizedBox(height: 16),
+            _sectionTitle(context, '经历记忆（${_selfMemories.length}）'),
+            if (_selfMemories.isEmpty)
+              _empty(context, '还没有自由时间留下的经历。')
+            else
+              for (final m in _selfMemories) _selfMemoryCard(context, m),
           ],
         ],
       ),
@@ -403,6 +425,38 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
                 ),
                 _miniAction(context, '恢复', () => _restore(thought)),
               ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _selfMemoryCard(BuildContext context, MemoryEntry memory) {
+    final cs = Theme.of(context).colorScheme;
+    return Card(
+      elevation: 0,
+      color: cs.surfaceContainerHighest.withValues(alpha: 0.25),
+      margin: const EdgeInsets.only(bottom: 8),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(memory.content, style: const TextStyle(fontSize: 14)),
+            const SizedBox(height: 4),
+            Text(
+              [
+                _sourceLabel(memory.source.name),
+                _date(memory.updatedAt),
+                if (memory.affectKnown)
+                  'V ${memory.valence.toStringAsFixed(1)} · A ${memory.arousal.toStringAsFixed(1)}',
+                'strength ${memory.strength.toStringAsFixed(2)}',
+              ].join(' · '),
+              style: TextStyle(
+                fontSize: 11,
+                color: cs.onSurface.withValues(alpha: 0.55),
+              ),
             ),
           ],
         ),
