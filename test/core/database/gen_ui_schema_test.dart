@@ -194,6 +194,10 @@ void main() {
         );
         if (version == 3) {
           for (final entry in oldSql.entries) {
+            // Schema 10 rebuilds memory_entry_rows to widen its CHECK
+            // constraints; its SQL text is allowed to change (and does). Every
+            // other published object must keep its exact old text.
+            if (entry.key == 'memory_entry_rows') continue;
             expect(
               raw.select('SELECT sql FROM sqlite_schema WHERE name = ?;', [
                 entry.key,
@@ -202,6 +206,15 @@ void main() {
               reason: entry.key,
             );
           }
+          final memorySql =
+              raw
+                      .select(
+                        "SELECT sql FROM sqlite_schema WHERE name = 'memory_entry_rows';",
+                      )
+                      .single['sql']
+                  as String;
+          expect(memorySql, contains('experience'));
+          expect(memorySql, contains('cold'));
         }
         insertState(raw);
         expect(matchCount(raw, 'alpha'), 1);

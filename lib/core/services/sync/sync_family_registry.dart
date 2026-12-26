@@ -370,6 +370,27 @@ const List<SyncFamily> kSyncFamilies = [
   ),
 
   // ---- never leaves this device, and says why ------------------------------
+  // ---- Tide personal build: device-local only --------------------------------
+  SyncFamily(
+    name: 'thoughts',
+    table: 'extension_entity_rows',
+    kind: 'thought',
+    ownership: SyncFamilyOwnership.deviceLocal,
+    deviceLocalReason:
+        'Tide thoughts are this device\'s inner life in the personal build. They '
+        'are not synced or backed up, so a peer never sees or merges them.',
+    scope: SyncFamilyScope.business,
+  ),
+  SyncFamily(
+    name: 'tideState',
+    table: 'extension_entity_rows',
+    kind: 'tideState',
+    ownership: SyncFamilyOwnership.deviceLocal,
+    deviceLocalReason:
+        'Disposable local scheduling state: the thought pocket, the next '
+        'self-wake time, free-time counters and the daily settle marker.',
+    scope: SyncFamilyScope.business,
+  ),
   SyncFamily(
     name: 'compressionMigration',
     table: 'extension_entity_rows',
