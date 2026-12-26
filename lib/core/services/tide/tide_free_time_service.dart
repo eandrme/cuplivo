@@ -420,7 +420,7 @@ class TideFreeTimeService {
         settings: settings,
         requestId: 'tide-free-${assistant.id}-${now.microsecondsSinceEpoch}',
         conversationId: conversation.id,
-      );
+      ).timeout(const Duration(minutes: 5));
     } on _TideFreeStop catch (e) {
       debugPrint('[TideFree] stopped: ${e.reason}');
     } catch (e) {
