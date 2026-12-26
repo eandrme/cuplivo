@@ -5,6 +5,7 @@ import '../../../core/models/assistant.dart';
 import '../../../core/models/thought_entry.dart';
 import '../../../core/providers/assistant_provider.dart';
 import '../../../core/services/thoughts/thought_repository.dart';
+import '../../../core/services/thoughts/tide_state_store.dart';
 
 /// Tide's thoughts page: per-assistant open thoughts, archive and pocket.
 ///
@@ -22,6 +23,7 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
   List<ThoughtEntry> _open = const [];
   List<ThoughtEntry> _archive = const [];
   List<ThoughtEntry> _pocket = const [];
+  bool _freeEnabled = true;
   bool _loading = true;
 
   @override
@@ -53,6 +55,7 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
       return;
     }
     final repo = context.read<ThoughtRepository>();
+    final freeEnabled = await context.read<TideStateStore>().readFreeEnabled();
     try {
       final open = await repo.openForAssistant(assistantId);
       final all = await repo.listForAssistant(assistantId);
@@ -64,6 +67,7 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
             .where((t) => t.status != ThoughtStatus.open)
             .toList(growable: false);
         _pocket = pocket;
+        _freeEnabled = freeEnabled;
         _loading = false;
       });
     } catch (e) {
@@ -232,6 +236,21 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
               padding: const EdgeInsets.only(bottom: 12),
               child: Text(assistantName, style: TextStyle(color: cs.onSurface)),
             ),
+          Padding(
+            padding: const EdgeInsets.only(top: 4, bottom: 8),
+            child: SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('空闲时自动进入自由时间'),
+              subtitle: const Text(
+                '约 30 分钟无对话或到自醒时间时，安静地想一想、写点记忆或念头；每天最多 3 次。',
+              ),
+              value: _freeEnabled,
+              onChanged: (value) async {
+                setState(() => _freeEnabled = value);
+                await context.read<TideStateStore>().writeFreeEnabled(value);
+              },
+            ),
+          ),
           if (_loading)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 32),

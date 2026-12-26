@@ -60,6 +60,18 @@ class TideStateStore {
   Future<void> writeFreeStats(String date, int count) =>
       write(freeStatsKey, {'date': date, 'count': count});
 
+  static const String freeEnabledKey = 'freeEnabled';
+
+  /// Free time is on by default; the Thoughts page's toggle is the only place
+  /// it can be switched off without removing the feature.
+  Future<bool> readFreeEnabled() async {
+    final data = await read(freeEnabledKey);
+    return data['enabled'] != false;
+  }
+
+  Future<void> writeFreeEnabled(bool enabled) =>
+      write(freeEnabledKey, {'enabled': enabled});
+
   static const String freeLastKey = 'freeLast';
 
   Future<DateTime?> readLastFreeAt() async {

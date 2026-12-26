@@ -145,6 +145,7 @@ class TideFreeTimeService {
     if (_running) return null;
     _running = true;
     try {
+      if (!await state.readFreeEnabled()) return null;
       final now = _clock().toUtc();
       final all = chatService.getAllConversations();
       if (all.isEmpty) return null;
