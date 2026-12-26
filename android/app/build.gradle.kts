@@ -64,6 +64,11 @@ android {
                 storePassword = keystoreProperties["storePassword"] as String
                 keyAlias = keystoreProperties["keyAlias"] as String
                 keyPassword = keystoreProperties["keyPassword"] as String
+                // Honor/Huawei package installers reject v2-only APKs with
+                // "该安装包未包含任何证书"; keep a JAR (v1) signature too.
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }

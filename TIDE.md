@@ -86,6 +86,8 @@ at `v6.5.0` (GitHub only allows one fork of the Kelivo network per account, and
 - Flutter 3.47.6 / Dart 3.13.5, same as upstream.
 - Android APK is built by GitHub Actions (`release.yml`, workflow dispatch with only
   `build_android=true`).
+- The release signing config explicitly enables v1 (JAR) as well as v2/v3 signing.
+  Honor/Huawei package installers reject v2-only APKs with "该安装包未包含任何证书".
 - Local checks:
   ```bash
   dart analyze --fatal-infos lib test
