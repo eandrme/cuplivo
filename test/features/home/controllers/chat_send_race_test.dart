@@ -406,6 +406,7 @@ class _GatedChatService extends ChatService {
     String? temporaryAfterGroupId,
     UiContextSubmission? uiContext,
     String? senderId,
+    Map<String, dynamic> extras = const {},
   }) async {
     if (content == 'preset question' && presetHold != null) {
       presetConversationId = conversationId;
@@ -430,6 +431,7 @@ class _GatedChatService extends ChatService {
       temporaryAfterGroupId: temporaryAfterGroupId,
       uiContext: uiContext,
       senderId: senderId,
+      extras: extras,
     );
   }
 

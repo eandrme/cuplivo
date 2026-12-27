@@ -290,6 +290,7 @@ extension _AssistantCommands on AppControlService {
         'date': ScheduledTask.dateKey(t.onceDate),
         'enabled': t.enabled,
         'assistant': t.assistantId,
+        'origin': t.origin.name,
       },
       revision: () => t.toJson()
         ..remove('revision')
@@ -340,6 +341,7 @@ extension _AssistantCommands on AppControlService {
           'weekdays': days,
           'onceDate': date == '' ? null : date,
           'enabled': v['enabled'] ?? old?.enabled ?? true,
+          'origin': ScheduledTaskOrigin.assistant.name,
         });
         await svc.save(next, enabled: next.enabled);
         return record(next);

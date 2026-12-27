@@ -6,6 +6,11 @@ enum ScheduledTaskUnavailablePolicy { remind, skip }
 
 enum ScheduledTaskRepeat { once, daily, weekdays, custom }
 
+/// Who authored the current task prompt. User tasks keep their original
+/// semantics; assistant-authored tasks are self-instructions and must not be
+/// fed back to the model as if the user had said them.
+enum ScheduledTaskOrigin { user, assistant }
+
 class ScheduledTask {
   static const defaultPreparationWindowMinutes = Duration.minutesPerDay;
   static const defaultPreparationPrompt =
@@ -48,6 +53,7 @@ class ScheduledTask {
     this.preparationWindowMinutes = defaultPreparationWindowMinutes,
     this.maxPrepareAttempts = 2,
     this.preparationCooldownMinutes = 10,
+    this.origin = ScheduledTaskOrigin.user,
     this.revision = 0,
     this.scheduleRevision = 0,
   });
@@ -71,6 +77,7 @@ class ScheduledTask {
       preparationCooldownMinutes,
       revision,
       scheduleRevision;
+  final ScheduledTaskOrigin origin;
 
   bool get canPrepare =>
       allowPreparation && mode != ScheduledTaskMode.regenerate;
@@ -96,6 +103,7 @@ class ScheduledTask {
     List<ScheduledTaskRun>? runs,
     int? revision,
     int? scheduleRevision,
+    ScheduledTaskOrigin? origin,
   }) => ScheduledTask(
     id: id,
     name: name,
@@ -127,6 +135,7 @@ class ScheduledTask {
     preparationCooldownMinutes: preparationCooldownMinutes,
     revision: revision ?? this.revision,
     scheduleRevision: scheduleRevision ?? this.scheduleRevision,
+    origin: origin ?? this.origin,
   );
 
   factory ScheduledTask.fromJson(Map<String, dynamic> json) => ScheduledTask(
@@ -165,6 +174,10 @@ class ScheduledTask {
     maxPrepareAttempts: (json['maxPrepareAttempts'] as int? ?? 2).clamp(1, 5),
     preparationCooldownMinutes:
         (json['preparationCooldownMinutes'] as int? ?? 10).clamp(1, 1440),
+    origin: ScheduledTaskOrigin.values.firstWhere(
+      (value) => value.name == (json['origin'] as String? ?? 'user'),
+      orElse: () => ScheduledTaskOrigin.user,
+    ),
     revision: json['revision'] as int? ?? 0,
     scheduleRevision: json['scheduleRevision'] as int? ?? 0,
     nextRunAt: json['nextRunAt'] == null
@@ -203,6 +216,7 @@ class ScheduledTask {
     'preparationWindowMinutes': preparationWindowMinutes,
     'maxPrepareAttempts': maxPrepareAttempts,
     'preparationCooldownMinutes': preparationCooldownMinutes,
+    'origin': origin.name,
     'revision': revision,
     'scheduleRevision': scheduleRevision,
   };

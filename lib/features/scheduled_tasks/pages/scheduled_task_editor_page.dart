@@ -409,6 +409,9 @@ class _ScheduledTaskEditorPageState extends State<ScheduledTaskEditorPage> {
           preparationWindowMinutes: preparationWindow,
           maxPrepareAttempts: preparationAttempts,
           preparationCooldownMinutes: preparationCooldown,
+          origin: prompt.text.trim() != widget.task?.prompt
+              ? ScheduledTaskOrigin.user
+              : (widget.task?.origin ?? ScheduledTaskOrigin.user),
         ),
       );
       if (mounted) Navigator.pop(context);

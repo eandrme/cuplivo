@@ -2412,6 +2412,10 @@ class _MessageListViewState extends State<MessageListView> {
   }) {
     final model = _effectiveRenderModels[index];
     final message = model.message;
+    // A free-time self-task trigger is an internal marker, not a user bubble.
+    if (message.role == 'user' && _selfTaskInfo(message) != null) {
+      return const SizedBox.shrink();
+    }
     final imported = widget.contextOperations
         .where(
           (op) =>
@@ -2580,6 +2584,9 @@ class _MessageListViewState extends State<MessageListView> {
                               buildContent(processingId == message.id),
                         )
                       : buildContent(false);
+                  if (message.role == 'assistant') {
+                    content = _wrapSelfTaskResult(message, content);
+                  }
 
                   final canSelect =
                       (message.role == 'user' || message.role == 'assistant');
@@ -2706,6 +2713,26 @@ class _MessageListViewState extends State<MessageListView> {
       key: ValueKey<String>(model.slotId),
       removing: widget.removingSlotIds.contains(model.slotId),
       child: item,
+    );
+  }
+
+  Map<String, dynamic>? _selfTaskInfo(ChatMessage message) {
+    final raw = message.extras['tideSelfTask'];
+    if (raw is! Map) return null;
+    return raw.cast<String, dynamic>();
+  }
+
+  Widget _wrapSelfTaskResult(ChatMessage message, Widget child) {
+    final info = _selfTaskInfo(message);
+    if (info == null) return child;
+    final title = (info['title'] ?? '').toString().trim();
+    final scheduledFor = (info['scheduledFor'] ?? '').toString().trim();
+    return _SelfTaskResultCard(
+      key: ValueKey('self-task-result-${message.id}'),
+      taskTitle: title,
+      scheduledFor: scheduledFor,
+      running: message.isStreaming,
+      child: child,
     );
   }
 
@@ -3521,5 +3548,121 @@ class ToolExtentInvalidationQueue {
     final ids = List<String>.of(_pending);
     _pending.clear();
     return (ids: ids, reschedule: false);
+  }
+}
+
+/// Chat-timeline presentation for an assistant-authored scheduled self task.
+/// The trigger is hidden and the whole tool/result process collapses behind
+/// this single row; expanding reveals the normal assistant timeline (tools,
+/// reasoning and final reply) plus the task metadata.
+class _SelfTaskResultCard extends StatefulWidget {
+  const _SelfTaskResultCard({
+    super.key,
+    required this.taskTitle,
+    required this.scheduledFor,
+    required this.running,
+    required this.child,
+  });
+
+  final String taskTitle;
+  final String scheduledFor;
+  final bool running;
+  final Widget child;
+
+  @override
+  State<_SelfTaskResultCard> createState() => _SelfTaskResultCardState();
+}
+
+class _SelfTaskResultCardState extends State<_SelfTaskResultCard> {
+  bool _expanded = false;
+
+  String get _timeLabel {
+    final raw = widget.scheduledFor;
+    if (raw.isEmpty) return '';
+    final at = DateTime.tryParse(raw);
+    if (at == null) return '';
+    final local = at.toLocal();
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${local.year}-${two(local.month)}-${two(local.day)} '
+        '${two(local.hour)}:${two(local.minute)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final title = widget.running ? '自由时间任务进行中' : '自由时间已完成任务';
+    final time = _timeLabel;
+    final hasMeta = widget.taskTitle.isNotEmpty || time.isNotEmpty;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
+          border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.35)),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => setState(() => _expanded = !_expanded),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.auto_awesome, size: 16, color: cs.primary),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ),
+                    Icon(
+                      _expanded ? Icons.expand_less : Icons.expand_more,
+                      size: 18,
+                      color: cs.onSurface.withValues(alpha: 0.6),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_expanded)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (hasMeta)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text(
+                          [
+                            if (widget.taskTitle.isNotEmpty)
+                              '任务：${widget.taskTitle}',
+                            if (time.isNotEmpty) '时间：$time',
+                          ].join(' · '),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurface.withValues(alpha: 0.6),
+                          ),
+                        ),
+                      ),
+                    widget.child,
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
   }
 }

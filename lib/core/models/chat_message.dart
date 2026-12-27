@@ -88,6 +88,11 @@ class ChatMessage extends HiveObject {
 
   final List<QuoteRef> quotes;
 
+  /// Schema-less feature metadata persisted with the message row. Unknown
+  /// keys are ignored by readers. Used for scheduled self-task triggers and
+  /// results (see `tideSelfTask`).
+  final Map<String, dynamic> extras;
+
   /// Which participant wrote this message in a group topic (null for the
   /// single-owner conversations every other flow uses).
   final String? senderId;
@@ -190,6 +195,7 @@ class ChatMessage extends HiveObject {
     List<MessagePart>? parts,
     List<QuoteRef> quotes = const [],
     this.senderId,
+    Map<String, dynamic> extras = const {},
     DateTime? timestamp,
     this.modelId,
     this.providerId,
@@ -215,6 +221,7 @@ class ChatMessage extends HiveObject {
     this.requestUsages = const [],
     this.requestCount,
   }) : quotes = List.unmodifiable(quotes),
+       extras = Map<String, dynamic>.unmodifiable(extras),
        _parts = parts is MessagePartSnapshot
            ? parts
            : MessagePartSnapshotBuilder().update(
@@ -354,6 +361,7 @@ class ChatMessage extends HiveObject {
     List<MessagePart>? parts,
     List<QuoteRef>? quotes,
     String? senderId,
+    Map<String, dynamic>? extras,
     DateTime? timestamp,
     String? modelId,
     String? providerId,
@@ -394,6 +402,7 @@ class ChatMessage extends HiveObject {
         parts: nextParts,
         quotes: quotes ?? this.quotes,
         senderId: senderId ?? this.senderId,
+        extras: extras ?? this.extras,
         timestamp: timestamp ?? this.timestamp,
         modelId: modelId ?? this.modelId,
         providerId: providerId ?? this.providerId,
@@ -439,6 +448,7 @@ class ChatMessage extends HiveObject {
       'content': content,
       'quotes': quotes.map((quote) => quote.toJson()).toList(),
       if (senderId != null) 'senderId': senderId,
+      if (extras.isNotEmpty) 'extras': extras,
       'parts': [
         for (final part in parts)
           {'kind': part.kind, 'payload': part.encodePayload()},
@@ -504,6 +514,9 @@ class ChatMessage extends HiveObject {
       senderId: (json['senderId'] as String?)?.trim().isNotEmpty == true
           ? json['senderId'] as String
           : null,
+      extras: json['extras'] is Map
+          ? Map<String, dynamic>.from(json['extras'] as Map)
+          : const {},
       timestamp: DateTime.parse(json['timestamp'] as String),
       modelId: json['modelId'] as String?,
       providerId: json['providerId'] as String?,

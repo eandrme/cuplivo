@@ -683,9 +683,13 @@ class ProactiveCareMessageFlow {
   ) {
     return [
       for (final m in messages)
+        // A free-time self-task trigger is an internal marker, not user
+        // speech. Its work/result lives in the task digest and the assistant
+        // reply; keep it out of user-facing transcripts.
         if ((m.role == 'user' || m.role == 'assistant') &&
             !m.isStreaming &&
-            m.content.trim().isNotEmpty)
+            m.content.trim().isNotEmpty &&
+            !(m.role == 'user' && m.extras['tideSelfTask'] != null))
           {'role': m.role, 'content': m.content},
     ];
   }

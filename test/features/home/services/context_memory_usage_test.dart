@@ -172,6 +172,7 @@ class _Generation extends Fake implements GenerationController {
     McpToolRouteSnapshot? mcpRouteSnapshot,
     WorkspaceToolContext? workspaceContext,
     String? conversationId,
+    bool excludeApprovalRequiredMcp = false,
   }) => tools;
 }
 

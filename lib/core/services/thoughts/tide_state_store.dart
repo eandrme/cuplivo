@@ -128,6 +128,52 @@ class TideStateStore {
     });
   }
 
+  // —— Self-scheduled task results (per assistant) ——
+
+  static String taskDigestKey(String assistantId) => 'taskDigest:$assistantId';
+
+  Future<String> readTaskDigest(String assistantId) async {
+    final data = await read(taskDigestKey(assistantId));
+    final entries = data['entries'];
+    if (entries is! List) return '';
+    return [
+      for (final entry in entries)
+        if (entry is String && entry.trim().isNotEmpty) entry.trim(),
+    ].join('\n\n');
+  }
+
+  Future<void> appendTaskDigest(String assistantId, String entry) async {
+    final text = entry.trim();
+    if (text.isEmpty) return;
+    final data = await read(taskDigestKey(assistantId));
+    final entries = <String>[
+      if (data['entries'] is List)
+        for (final old in data['entries'] as List)
+          if (old is String && old.trim().isNotEmpty) old.trim(),
+    ];
+    entries.add(text);
+    while (entries.length > 3) {
+      entries.removeAt(0);
+    }
+    await write(taskDigestKey(assistantId), {'entries': entries});
+  }
+
+  // —— Last free-time run (per assistant, for the debug panel) ——
+
+  static String lastFreeRunKey(String assistantId) =>
+      'lastFreeRun:$assistantId';
+
+  Future<Map<String, dynamic>> readLastFreeRun(String assistantId) async =>
+      read(lastFreeRunKey(assistantId));
+
+  Future<void> writeLastFreeRun(
+    String assistantId,
+    Map<String, dynamic> data,
+  ) => write(lastFreeRunKey(assistantId), {
+    ...data,
+    'at': DateTime.now().toUtc().toIso8601String(),
+  });
+
   // —— Daily maintenance marker (global) ——
 
   static const String settleDateKey = 'settleDate';

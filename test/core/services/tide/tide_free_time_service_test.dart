@@ -95,7 +95,7 @@ void main() {
     ChatService? chat,
     DateTime Function()? clock,
     TideFreeTimeTextSend? textSender,
-    TideExternalToolsBuilder? externalToolsBuilder,
+    TideSelfTaskScheduler? selfTaskScheduler,
     TideProactiveMessageSender? proactiveSender,
   }) => TideFreeTimeService(
     chatService: chat ?? _FakeChatService([conversation]),
@@ -109,7 +109,7 @@ void main() {
     sender: sender,
     clock: clock,
     textSender: textSender,
-    externalToolsBuilder: externalToolsBuilder,
+    selfTaskScheduler: selfTaskScheduler,
     proactiveSender: proactiveSender,
   );
 
@@ -380,15 +380,16 @@ void main() {
     expect(toolResult, contains('安静时段'));
   });
 
-  test('passes external tools and records the activity digest', () async {
+  test('schedules a self task and exposes the new tool', () async {
     final clock = DateTime(2026, 12, 26, 12);
     final local = Conversation(
       title: 'Chat',
       assistantId: assistant.id,
       updatedAt: clock.subtract(const Duration(hours: 2)).toUtc(),
     );
-    final calls = <String>[];
-    final returned = <String>[];
+    final scheduled = <Map<String, Object>>[];
+    var toolResult = '';
+    String? userPrompt;
     // ignore: prefer_function_declarations_over_variables
     final sender =
         ({
@@ -405,49 +406,138 @@ void main() {
           final names = tools!
               .map((t) => ((t['function'] as Map)['name']).toString())
               .toList();
-          expect(names, contains('ext__lookup'));
-          returned.add(
-            '${await onToolCall?.call('ext__lookup', {'query': '夏天'})}',
-          );
+          expect(names, contains('schedule_self_task'));
+          userPrompt = (messages.last['content'] ?? '').toString();
+          toolResult =
+              '${await onToolCall?.call('schedule_self_task', {'delay_minutes': 15, 'title': '查明天天气', 'instruction': '用 MCP 查明天天气并记下来'})}';
           return const TextGenerationResult(parts: []);
         };
     final result = await service(
       sender: sender,
       chat: _FakeChatService([local]),
       clock: () => clock,
-      externalToolsBuilder:
+      selfTaskScheduler:
           ({
             required assistant,
             required conversation,
-            required providerKey,
-            required modelId,
-            required config,
-          }) async => TideExternalTools(
-            definitions: [
-              {
-                'type': 'function',
-                'function': {
-                  'name': 'ext__lookup',
-                  'description': 'lookup',
-                  'parameters': {'type': 'object', 'properties': {}},
-                },
-              },
-            ],
-            names: {'ext__lookup'},
-            handler: (name, args, {toolCallId}) async {
-              calls.add('$name:${args['query']}');
-              return '找到 2 条资料';
-            },
-          ),
+            required title,
+            required instruction,
+            required delay,
+          }) async {
+            scheduled.add({
+              'title': title,
+              'instruction': instruction,
+              'minutes': delay.inMinutes,
+              'conversation': conversation.id,
+            });
+            return (id: 'self-1', at: clock.add(delay).toUtc());
+          },
     ).maybeRun();
     expect(result, isNotNull);
-    expect(result!.toolCalls, 1);
-    expect(calls, ['ext__lookup:夏天']);
-    expect(returned.single, '找到 2 条资料');
-    final digest = await state.readDigest(assistant.id);
-    expect(digest, contains('ext__lookup'));
-    expect(digest, contains('找到 2 条资料'));
+    expect(result!.scheduledTasks, 1);
+    expect(scheduled, hasLength(1));
+    expect(scheduled.single['title'], '查明天天气');
+    expect(scheduled.single['minutes'], 15);
+    expect(toolResult, contains('self-1'));
+    expect(userPrompt, contains('自由时间本身不能直接调用 MCP'));
+    expect(userPrompt, contains('口袋为空不代表不用想'));
+    final lastRun = await state.readLastFreeRun(assistant.id);
+    expect(lastRun['scheduledTasks'], 1);
+    expect(
+      (lastRun['tools'] as List).cast<String>(),
+      contains('schedule_self_task'),
+    );
   });
+
+  test(
+    'force run bypasses idle and daily limits without spending quota',
+    () async {
+      final now = DateTime.now().toUtc();
+      final localNow = now.toLocal();
+      final today =
+          '${localNow.year.toString().padLeft(4, '0')}-'
+          '${localNow.month.toString().padLeft(2, '0')}-'
+          '${localNow.day.toString().padLeft(2, '0')}';
+      await state.writeFreeStats(today, TideFreeTimeService.dailyMax);
+      final previousFree = now.subtract(const Duration(minutes: 5));
+      await state.writeLastFreeAt(previousFree);
+      final active = Conversation(
+        title: 'Chat',
+        assistantId: assistant.id,
+        updatedAt: now,
+      );
+      var calls = 0;
+      // ignore: prefer_function_declarations_over_variables
+      final sender =
+          ({
+            required config,
+            required modelId,
+            required messages,
+            tools,
+            onToolCall,
+            required assistant,
+            required settings,
+            requestId,
+            conversationId,
+          }) async {
+            calls++;
+            return const TextGenerationResult(parts: []);
+          };
+      final result = await service(
+        sender: sender,
+        chat: _FakeChatService([active]),
+        clock: () => now.toLocal(),
+      ).maybeRun(force: true);
+      expect(result, isNotNull);
+      expect(calls, 1);
+      final stats = await state.readFreeStats();
+      expect(stats.count, TideFreeTimeService.dailyMax);
+      expect(await state.readLastFreeAt(), previousFree);
+      final lastRun = await state.readLastFreeRun(assistant.id);
+      expect(lastRun['toolCalls'], 0);
+      expect((lastRun['tools'] as List).cast<String>(), isNotEmpty);
+    },
+  );
+
+  test(
+    'prior activity and self-task digests are injected into the prompt',
+    () async {
+      final clock = DateTime(2026, 12, 26, 12);
+      final local = Conversation(
+        title: 'Chat',
+        assistantId: assistant.id,
+        updatedAt: clock.subtract(const Duration(hours: 2)).toUtc(),
+      );
+      await state.writeDigest(assistant.id, '上次自由时间：想过海边。');
+      await state.appendTaskDigest(assistant.id, '自排任务查天气的结果：晴。');
+      String? prompt;
+      // ignore: prefer_function_declarations_over_variables
+      final sender =
+          ({
+            required config,
+            required modelId,
+            required messages,
+            tools,
+            onToolCall,
+            required assistant,
+            required settings,
+            requestId,
+            conversationId,
+          }) async {
+            prompt = (messages.last['content'] ?? '').toString();
+            return const TextGenerationResult(parts: []);
+          };
+      await service(
+        sender: sender,
+        chat: _FakeChatService([local]),
+        clock: () => clock,
+      ).maybeRun();
+      expect(prompt, contains('上次自由时间：想过海边。'));
+      expect(prompt, contains('自排任务查天气的结果：晴。'));
+      expect(prompt, contains('[你上次自由时间的活动]'));
+      expect(prompt, contains('[最近自排任务的结果]'));
+    },
+  );
 
   test(
     'merges a new thought with an existing open one via the merge prompt',

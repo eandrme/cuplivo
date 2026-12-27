@@ -337,4 +337,43 @@ void main() {
       expect(await repository.getActiveStreamingIds(), isEmpty);
     },
   );
+
+  test('message extras persist on both turns and can be read back', () async {
+    final extras = <String, dynamic>{
+      'tideSelfTask': {'id': 'task-1', 'title': '查天气', 'prompt': '用 MCP 查明天天气'},
+    };
+    final firstUser = ChatMessage(
+      id: 'user-extras',
+      conversationId: conversation.id,
+      role: 'user',
+      content: '（自由时间任务）',
+      extras: extras,
+      timestamp: timestamp,
+    );
+    final firstAssistant = ChatMessage(
+      id: 'assistant-extras',
+      conversationId: conversation.id,
+      role: 'assistant',
+      content: '',
+      modelId: 'model',
+      providerId: 'provider',
+      isStreaming: true,
+      extras: extras,
+      timestamp: timestamp.add(const Duration(microseconds: 1)),
+    );
+    await repository.beginSendGeneration(
+      conversation: conversation,
+      userMessage: firstUser,
+      assistantMessage: firstAssistant,
+      runId: 'run-extras',
+    );
+    final storedUser = await repository.getMessage(firstUser.id);
+    final storedAssistant = await repository.getMessage(firstAssistant.id);
+    expect(storedUser?.extras['tideSelfTask'], isA<Map>());
+    expect(storedAssistant?.extras, storedUser?.extras);
+    expect(
+      (storedAssistant?.extras['tideSelfTask'] as Map)['prompt'],
+      '用 MCP 查明天天气',
+    );
+  });
 }

@@ -119,6 +119,7 @@ class GenerationController {
     McpToolRouteSnapshot? mcpRouteSnapshot,
     WorkspaceToolContext? workspaceContext,
     String? conversationId,
+    bool excludeApprovalRequiredMcp = false,
   }) {
     return toolHandlerService.buildToolDefinitions(
       settings,
@@ -131,6 +132,7 @@ class GenerationController {
       mcpRouteSnapshot: mcpRouteSnapshot,
       workspaceContext: workspaceContext,
       conversationId: conversationId,
+      excludeApprovalRequiredMcp: excludeApprovalRequiredMcp,
     );
   }
 

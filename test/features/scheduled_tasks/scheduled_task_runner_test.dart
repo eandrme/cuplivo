@@ -324,6 +324,42 @@ void main() {
     });
   }
 
+  testWidgets(
+    'assistant-authored task uses a marker trigger and self-task extras',
+    (tester) async {
+      final harness = await mount(tester);
+      await tester.runAsync(() async {
+        harness.server.releaseTools.complete();
+        final conversation = Conversation(
+          id: 'existing',
+          title: 'Existing chat',
+          assistantId: 'assistant',
+        );
+        harness.chat.existing[conversation.id] = conversation;
+        await harness.chat.repository.putConversation(conversation);
+        const task = ScheduledTask(
+          id: 'self-task',
+          name: '查天气',
+          prompt: '用 MCP 查明天天气',
+          assistantId: 'assistant',
+          hour: 8,
+          minute: 0,
+          mode: ScheduledTaskMode.followUp,
+          conversationId: 'existing',
+          origin: ScheduledTaskOrigin.assistant,
+        );
+        expect(await harness.run(null, task), isA<_RequestCaptured>());
+        final request = harness.viewModel.requests.single;
+        expect(request.prompt, '（自由时间任务）');
+        final input = harness.viewModel.inputs.single;
+        final info = input.messageExtras['tideSelfTask'];
+        expect(info, isA<Map>());
+        expect((info as Map)['title'], '查天气');
+        expect(info['prompt'], '用 MCP 查明天天气');
+      });
+    },
+  );
+
   testWidgets('task cannot run with a disabled model', (tester) async {
     final harness = await mount(tester);
     await tester.runAsync(() async {
@@ -620,6 +656,7 @@ class _RecordingViewModel extends Fake implements HomeViewModel {
   final McpProvider mcpProvider;
   final AssistantProvider assistants;
   final toolSnapshots = <List<String>>[];
+  final inputs = <ChatInputData>[];
   final requests =
       <
         ({
@@ -662,6 +699,7 @@ class _RecordingViewModel extends Fake implements HomeViewModel {
     bool scheduledNotify = true,
     bool scheduledPreview = true,
   }) async {
+    inputs.add(input);
     requests.add((
       conversationId: conversation.id,
       messageId: null,

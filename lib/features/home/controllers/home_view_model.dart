@@ -12,6 +12,7 @@ import '../../../core/models/auto_retry_options.dart';
 import '../../../core/services/chat/compression_templates.dart';
 import '../../../core/models/context_operation.dart';
 import '../../../core/services/scheduled_tasks_service.dart';
+import 'package:uuid/uuid.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -23,26 +24,22 @@ import '../../../core/models/group_chat.dart';
 import '../../../core/models/queued_turn.dart';
 import '../../../core/models/compress_context_options.dart';
 import '../../../core/models/conversation.dart';
+import '../../../core/models/scheduled_task.dart';
 import '../../../core/services/chat/context_compression_service.dart';
 import '../../../core/providers/assistant_provider.dart';
 import '../../../core/providers/group_chat_provider.dart';
 import '../../../core/providers/settings_provider.dart';
-import '../../../core/providers/mcp_provider.dart';
 import '../../../core/providers/user_provider.dart';
 import '../../../core/database/business_preferences.dart';
 import '../../../core/services/api/chat_api_service.dart';
 import '../../../core/services/chat/chat_service.dart';
-import '../../../core/services/conversation_tool_permissions.dart';
 import '../../../core/services/instruction_injection_store.dart';
 import '../../../core/services/memory_store.dart';
 import '../../../core/services/logging/flutter_logger.dart';
 import '../../../core/services/model_spec/model_spec_resolver.dart';
-import '../../../core/services/mcp/mcp_tool_service.dart';
 import '../../../core/services/memory/memory_pipeline.dart';
-import '../../../core/models/tool_permission_mode.dart';
 import '../../../core/providers/memory_provider_v2.dart';
 import '../../../core/services/thoughts/thought_repository.dart';
-import '../services/built_in_tool_names.dart';
 import '../../../core/services/thoughts/tide_state_store.dart';
 import '../../../core/services/tide/tide_free_time_service.dart';
 import '../../../core/services/memory/memory_prompts.dart';
@@ -811,7 +808,13 @@ class HomeViewModel extends ChangeNotifier {
   Future<String> _tideFreeDigestContext(Assistant assistant) async {
     if (!_contextProvider.mounted) return '';
     try {
-      return _contextProvider.read<TideStateStore>().readDigest(assistant.id);
+      final state = _contextProvider.read<TideStateStore>();
+      final free = (await state.readDigest(assistant.id)).trim();
+      final tasks = (await state.readTaskDigest(assistant.id)).trim();
+      return [
+        if (free.isNotEmpty) free,
+        if (tasks.isNotEmpty) '[最近自排任务的结果]\n$tasks',
+      ].join('\n\n');
     } catch (_) {
       return '';
     }
@@ -882,105 +885,69 @@ class HomeViewModel extends ChangeNotifier {
     }
   }
 
-  /// Exposes enabled MCP tools to a free-time session through the same
-  /// ToolHandlerService route snapshot the normal chat uses. Tools that need
-  /// interactive approval are skipped unless the conversation is full access,
-  /// so a background session can never silently prompt or bypass a guard.
-  Future<TideExternalTools?> _tideExternalTools({
+  /// Books a one-shot task created by the free-time model. This is the narrow
+  /// replacement for exposing general app control / MCP to free time.
+  Future<({String id, DateTime at})> _scheduleTideSelfTask({
     required Assistant assistant,
     required Conversation conversation,
-    required String providerKey,
-    required String modelId,
-    required ProviderConfig config,
+    required String title,
+    required String instruction,
+    required Duration delay,
   }) async {
-    if (!_contextProvider.mounted) return null;
-    if (!ModelSpecResolver.instance.spec(config, modelId).supportsTool) {
-      return null;
+    final current = _chatService.getConversation(conversation.id);
+    if (current == null || current.assistantId != assistant.id) {
+      throw StateError('conversation_changed');
     }
-    final settings = _contextProvider.read<SettingsProvider>();
-    final mcpProvider = _contextProvider.read<McpProvider>();
-    final mcpToolService = _contextProvider.read<McpToolService>();
-    final assistantProvider = _contextProvider.read<AssistantProvider>();
-    final toolHandler = _generationController.toolHandlerService;
-    final permissions = ConversationToolPermissions.forChat(_chatService);
-
-    final routeSnapshot = await toolHandler.captureMcpToolRoutes(
-      assistant,
-      conversationId: conversation.id,
-      discoverWorkspaceTools: true,
-    );
-    final available = mcpToolService.listAvailableToolsForAssistant(
-      mcpProvider,
-      assistantProvider,
-      assistant.id,
-      conversation: conversation,
-      routeSnapshot: routeSnapshot,
-      reservedNames: BuiltInToolNames.all,
-    );
-    if (available.isEmpty) return null;
-
-    final fullAccess =
-        permissions.read(conversation.id)?.mode ==
-        ToolPermissionMode.fullAccess;
-    final allowed = <String>{};
-    for (final tool in available) {
-      if (TideFreeTimeService.localToolNames.contains(tool.name)) {
-        debugPrint(
-          '[TideFree] MCP tool shadows a local tool; skipped: ${tool.name}',
-        );
-        continue;
-      }
-      final needsApproval = mcpToolService.toolNeedsApprovalForAssistant(
-        mcpProvider,
-        assistantProvider,
-        conversation: conversation,
-        assistantId: assistant.id,
-        toolName: tool.name,
-        routeSnapshot: routeSnapshot,
-        reservedNames: BuiltInToolNames.all,
-      );
-      if (needsApproval && !fullAccess) {
-        debugPrint('[TideFree] MCP tool needs approval; skipped: ${tool.name}');
-        continue;
-      }
-      allowed.add(tool.name);
-    }
-    if (allowed.isEmpty) return null;
-
-    final definitions = toolHandler
-        .buildToolDefinitions(
-          settings,
-          assistant,
-          providerKey,
-          modelId,
-          false,
-          isToolModel: (p, m) => ModelSpecResolver.instance
-              .spec(settings.getProviderConfig(p), m)
-              .supportsTool,
-          mcpRouteSnapshot: routeSnapshot,
-          conversationId: conversation.id,
+    final service = ScheduledTasksService.instance;
+    await service.refresh();
+    final pending = service.tasks
+        .where(
+          (t) =>
+              t.assistantId == assistant.id &&
+              t.origin == ScheduledTaskOrigin.assistant &&
+              t.enabled &&
+              t.nextRunAt != null &&
+              !t.exhausted,
         )
-        .where((definition) {
-          final function = definition['function'];
-          final name = function is Map ? function['name'] : null;
-          return name is String && allowed.contains(name);
-        })
-        .toList(growable: false);
-    if (definitions.isEmpty) return null;
-
-    final handler = toolHandler.buildToolCallHandler(
-      settings,
-      assistant,
+        .length;
+    if (pending >= TideFreeTimeService.maxPendingSelfTasks) {
+      throw StateError(
+        '自排任务最多 ${TideFreeTimeService.maxPendingSelfTasks} 个待执行',
+      );
+    }
+    final now = DateTime.now();
+    final target = now.add(delay);
+    final when = DateTime(
+      target.year,
+      target.month,
+      target.day,
+      target.hour,
+      target.minute,
+    );
+    if (when.difference(now) <
+        Duration(minutes: TideFreeTimeService.minSelfTaskDelayMinutes)) {
+      throw StateError(
+        '自排任务至少要 ${TideFreeTimeService.minSelfTaskDelayMinutes} 分钟后执行',
+      );
+    }
+    final task = ScheduledTask(
+      id: const Uuid().v4(),
+      name: title,
+      prompt: instruction,
+      assistantId: assistant.id,
+      hour: when.hour,
+      minute: when.minute,
+      weekdays: const [1, 2, 3, 4, 5, 6, 7],
+      onceDate: when,
+      mode: ScheduledTaskMode.followUp,
       conversationId: conversation.id,
-      mcpRouteSnapshot: routeSnapshot,
-      unattended: true,
+      origin: ScheduledTaskOrigin.assistant,
+      enabled: true,
+      notify: false,
+      showPreview: false,
     );
-    if (handler == null) return null;
-    return TideExternalTools(
-      definitions: definitions,
-      names: allowed,
-      handler: handler,
-    );
+    await service.save(task, enabled: true);
+    return (id: task.id, at: when.toUtc());
   }
 
   /// Starts the in-app free-time loop: an immediate catch-up, then one check a
@@ -998,6 +965,7 @@ class HomeViewModel extends ChangeNotifier {
       return;
     }
     _tideFreeActive = true;
+    TideFreeTimeTrigger.runNow = _runTideFreeTimeNow;
     unawaited(_ensureTideDailyMaintenance());
     unawaited(_maybeRunTideFreeTime());
     _tideFreeTimer ??= Timer.periodic(const Duration(minutes: 1), (_) {
@@ -1045,6 +1013,46 @@ class HomeViewModel extends ChangeNotifier {
     }
   }
 
+  TideFreeTimeService _createTideFreeTimeService() => TideFreeTimeService(
+    chatService: _chatService,
+    settings: _contextProvider.read<SettingsProvider>(),
+    assistants: _contextProvider.read<AssistantProvider>(),
+    memoryRepository: _contextProvider.read<MemoryProviderV2>().repository,
+    thoughts: _contextProvider.read<ThoughtRepository>(),
+    state: _contextProvider.read<TideStateStore>(),
+    memoryContextBuilder: _tideMemoryContext,
+    userNickname: () => _contextProvider.read<UserProvider>().name,
+    selfTaskScheduler: _scheduleTideSelfTask,
+    proactiveSender: _sendTideProactiveMessage,
+  );
+
+  Future<TideFreeTimeResult?> _runTideFreeTimeNow() async {
+    if (_disposed || _tideFreeRunning || !_contextProvider.mounted) return null;
+    _tideFreeRunning = true;
+    try {
+      final result = await _createTideFreeTimeService().maybeRun(force: true);
+      if (result != null) {
+        debugPrint(
+          '[TideFree] manual ${result.assistantId} tools=${result.toolCalls} '
+          'memories=${result.memoriesWritten} thoughts=${result.thoughtsWritten} '
+          'reviewed=${result.reviewed} merged=${result.thoughtsMerged} '
+          'skipped=${result.thoughtsSkipped} sent=${result.sentProactive} '
+          'scheduled=${result.scheduledTasks}'
+          '${result.error == null ? '' : ' error=${result.error}'}',
+        );
+      }
+      return result;
+    } catch (e, st) {
+      FlutterLogger.log(
+        '[TideFree] manual failed: $e\n$st',
+        tag: 'HomeViewModel',
+      );
+      return null;
+    } finally {
+      _tideFreeRunning = false;
+    }
+  }
+
   Future<void> _maybeRunTideFreeTime() async {
     if (_disposed || !_tideFreeActive || _tideFreeRunning) return;
     if (loadingConversationIds.isNotEmpty) return;
@@ -1053,25 +1061,14 @@ class HomeViewModel extends ChangeNotifier {
     try {
       final assistantProvider = _contextProvider.read<AssistantProvider>();
       if (assistantProvider.chatAssistants.isEmpty) return;
-      final service = TideFreeTimeService(
-        chatService: _chatService,
-        settings: _contextProvider.read<SettingsProvider>(),
-        assistants: assistantProvider,
-        memoryRepository: _contextProvider.read<MemoryProviderV2>().repository,
-        thoughts: _contextProvider.read<ThoughtRepository>(),
-        state: _contextProvider.read<TideStateStore>(),
-        memoryContextBuilder: _tideMemoryContext,
-        userNickname: () => _contextProvider.read<UserProvider>().name,
-        externalToolsBuilder: _tideExternalTools,
-        proactiveSender: _sendTideProactiveMessage,
-      );
-      final result = await service.maybeRun();
+      final result = await _createTideFreeTimeService().maybeRun();
       if (result != null) {
         debugPrint(
           '[TideFree] ${result.assistantId} tools=${result.toolCalls} '
           'memories=${result.memoriesWritten} thoughts=${result.thoughtsWritten} '
           'reviewed=${result.reviewed} merged=${result.thoughtsMerged} '
-          'skipped=${result.thoughtsSkipped} sent=${result.sentProactive}'
+          'skipped=${result.thoughtsSkipped} sent=${result.sentProactive} '
+          'scheduled=${result.scheduledTasks}'
           '${result.error == null ? '' : ' error=${result.error}'}',
         );
       }

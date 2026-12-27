@@ -9111,6 +9111,7 @@ FROM conversation_rows;
         extrasJson: Value(
           _encodeTokenExtras(
             current.extrasJson,
+            messageExtras: message.extras,
             reasoningTokens: message.reasoningTokens,
             cacheWriteTokens: message.cacheWriteTokens,
             finishUsage: Value(message.finishUsage),
@@ -10724,6 +10725,7 @@ FROM json_each(?2) s WHERE NOT EXISTS (
       groupId: row.groupId,
       version: row.version,
       senderId: row.senderId,
+      extras: extras,
       promptTokens: row.promptTokens,
       completionTokens: row.completionTokens,
       cachedTokens: row.cachedTokens,
@@ -11062,6 +11064,7 @@ FROM json_each(?2) s WHERE NOT EXISTS (
       extrasJson: Value(
         _encodeTokenExtras(
           '{}',
+          messageExtras: message.extras,
           reasoningTokens: message.reasoningTokens,
           cacheWriteTokens: message.cacheWriteTokens,
           finishUsage: Value(message.finishUsage),
@@ -11240,6 +11243,7 @@ FROM json_each(?2) s WHERE NOT EXISTS (
 
   String _encodeTokenExtras(
     String existing, {
+    Map<String, dynamic>? messageExtras,
     int? reasoningTokens,
     int? cacheWriteTokens,
     Value<TokenUsage?> finishUsage = const Value.absent(),
@@ -11250,6 +11254,9 @@ FROM json_each(?2) s WHERE NOT EXISTS (
     List<QuoteRef>? quotes,
   }) {
     final extras = Map<String, dynamic>.from(_decodeExtrasJson(existing));
+    if (messageExtras != null) {
+      extras.addAll(messageExtras);
+    }
     if (reasoningTokens != null) {
       extras[_reasoningTokensExtraKey] = reasoningTokens;
     }

@@ -7,6 +7,7 @@ import '../../core/models/chat_input_data.dart';
 import '../../core/models/conversation.dart';
 import '../../core/models/conversation_mcp_settings.dart';
 import '../../core/models/workspace_binding.dart';
+import '../../core/models/chat_message.dart';
 import '../../core/models/scheduled_task.dart';
 import '../../core/providers/assistant_provider.dart';
 import '../../core/providers/settings_provider.dart';
@@ -16,6 +17,7 @@ import '../../core/providers/world_book_provider.dart';
 import '../../core/services/chat/chat_service.dart';
 import '../../core/services/chat/document_text_extractor.dart';
 import '../../core/services/scheduled_tasks_service.dart';
+import '../../core/services/thoughts/tide_state_store.dart';
 import '../home/controllers/chat_actions.dart';
 import '../home/controllers/home_view_model.dart';
 import '../home/services/ask_user_interaction_service.dart';
@@ -36,6 +38,15 @@ Future<Map<String, Object?>> runScheduledTask(
   final chat = context.read<ChatService>();
   final approvals = context.read<ToolApprovalService>();
   final questions = context.read<AskUserInteractionService>();
+  TideStateStore? tideState;
+  try {
+    tideState = context.read<TideStateStore>();
+  } catch (_) {
+    // Headless/test harnesses may omit the Tide state provider.
+  }
+  final selfTask =
+      task.origin == ScheduledTaskOrigin.assistant &&
+      task.mode != ScheduledTaskMode.regenerate;
   await Future.wait([
     settings.loaded,
     mcp.loaded,
@@ -145,14 +156,31 @@ Future<Map<String, Object?>> runScheduledTask(
       scheduledPreview: task.showPreview,
     );
   } else {
+    final input = selfTask
+        ? ChatInputData(
+            // Only a trigger marker goes in the user turn. The task prompt
+            // travels in extras and is injected as system context by the
+            // message builder, so the model does not treat its own task as a
+            // user message.
+            text: '（自由时间任务）',
+            messageExtras: {
+              'tideSelfTask': {
+                'id': task.id,
+                'title': task.name,
+                'prompt': task.prompt,
+                'scheduledFor': DateTime.now().toUtc().toIso8601String(),
+              },
+            },
+          )
+        : ChatInputData(text: task.prompt);
     result = await viewModel.sendScheduledMessage(
-      input: ChatInputData(text: task.prompt),
+      input: input,
       conversation: conversation,
       assistant: assistant,
       modelOverride: modelOverride,
       onGenerationStarted: onStarted,
-      scheduledNotify: task.notify,
-      scheduledPreview: task.showPreview,
+      scheduledNotify: selfTask ? false : task.notify,
+      scheduledPreview: selfTask ? false : task.showPreview,
     );
   }
   if (cancellation.cancelled) await cancellation.cancel();
@@ -171,14 +199,28 @@ Future<Map<String, Object?>> runScheduledTask(
     if (run == null) throw StateError('generation_run_missing');
     if (run.state.isTerminal) {
       final message = await repository.getMessage(result.assistantMessage!.id);
-      return {
+      final preview = (message?.content ?? '').characters.take(200).toString();
+      final outcome = {
         'conversationId': conversation.id,
         'status': run.state == GenerationRunState.completed
             ? 'completed'
             : 'failed',
-        'preview': (message?.content ?? '').characters.take(200).toString(),
+        'preview': preview,
         if (run.errorCode != null) 'error': run.errorCode,
       };
+      if (selfTask) {
+        await _recordSelfTaskResult(
+          state: tideState,
+          task: task,
+          assistantId: assistant.id,
+          message: message,
+          completed: run.state == GenerationRunState.completed,
+          preview: preview,
+          error: run.errorCode,
+          chat: chat,
+        );
+      }
+      return outcome;
     }
     // Preserve tool approval rules. Unattended runs cannot answer for the user.
     if (approvals.pendingRequests.any(
@@ -199,5 +241,48 @@ Future<Map<String, Object?>> runScheduledTask(
       throw TimeoutException('execution_timeout');
     }
     await Future<void>.delayed(const Duration(milliseconds: 500));
+  }
+}
+
+Future<void> _recordSelfTaskResult({
+  required TideStateStore? state,
+  required ScheduledTask task,
+  required String assistantId,
+  required ChatMessage? message,
+  required bool completed,
+  required String preview,
+  required String? error,
+  required ChatService chat,
+}) async {
+  if (state == null) return;
+  final toolNames = <String>{};
+  if (message != null) {
+    for (final event in chat.getToolEventsForMessage(message)) {
+      final name = (event['name'] ?? '').toString().trim();
+      if (name.isNotEmpty) toolNames.add(name);
+    }
+  }
+  final local = DateTime.now();
+  String two(int value) => value.toString().padLeft(2, '0');
+  final stamp =
+      '${local.year}-${two(local.month)}-${two(local.day)} '
+      '${two(local.hour)}:${two(local.minute)}';
+  final prompt = task.prompt.trim();
+  final buffer = StringBuffer()
+    ..writeln('$stamp 自排任务「${task.name}」${completed ? '完成' : '失败'}');
+  if (prompt.isNotEmpty) {
+    buffer.writeln(
+      '指令：${prompt.length > 240 ? '${prompt.substring(0, 240)}…' : prompt}',
+    );
+  }
+  if (toolNames.isNotEmpty) buffer.writeln('工具：${toolNames.join('、')}');
+  if (preview.trim().isNotEmpty) buffer.writeln('结果：${preview.trim()}');
+  if (!completed && (error ?? '').trim().isNotEmpty) {
+    buffer.writeln('错误：${error!.trim()}');
+  }
+  try {
+    await state.appendTaskDigest(assistantId, buffer.toString().trim());
+  } catch (_) {
+    // Digest is disposable context; never fail a delivered task over it.
   }
 }

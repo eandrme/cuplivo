@@ -45,15 +45,30 @@ at `v6.5.0` (GitHub only allows one fork of the Kelivo network per account, and
   30 minutes without messages (or on a due self-wake), at most 3 times per local day
   globally, only while the app is alive; a resume catches up once. There is no native
   alarm/foreground service for free time.
+- The prompt now explicitly asks the model to review its thoughts, recent conversation and
+  memories and write new thoughts/experiences when it finds something, including when the
+  pocket is empty. It also injects the previous free-time digest and recent self-task
+  results. Settings → Memory → 念头 has an "立即运行自由时间" debug button and a last-run
+  panel (tool calls, counts, errors, recent self-task results); a manual run does not
+  spend the daily quota.
 - Tools offered to the model: `thoughts`, `review_thought`, `choose_thoughts`,
-  `write_note`, `schedule_wake`, `send_proactive`, plus the MCP tools enabled for the
-  conversation/assistant. `write_note` stores assistant `experience` memories and
+  `write_note`, `schedule_wake`, `send_proactive`, `schedule_self_task`. Free time does
+  **not** expose MCP directly. `write_note` stores assistant `experience` memories and
   new thoughts; `schedule_wake` stores a per-assistant wake time.
 - `send_proactive` delivers one model-written message per free session through the same
   durable-message + "Ta的来信" notification path (quiet hours 23:30–07:00 are refused and a
-  pending care time is cleared to avoid a double letter). MCP tools that need interactive
-  approval are hidden unless the conversation is in full-access mode, since free time
-  cannot ask.
+  pending care time is cleared to avoid a double letter).
+- `schedule_self_task` books a one-shot task (5–1440 minutes ahead, at most 3 pending per
+  assistant) through `ScheduledTasksService`. The scheduled-task runner then connects MCP
+  and runs the normal chat tool stack. Tasks carry `origin=assistant` when authored by the
+  model (including app-control-created tasks); user-created tasks keep `origin=user`.
+- Assistant-authored tasks execute with the task prompt injected as system context while
+  only a marker is stored in the user turn. The trigger message is hidden in the chat; the
+  result is rendered as a collapsed "自由时间已完成任务" card that expands to the tool
+  process and final reply, with no notification. A compact result digest is appended per
+  assistant and shown in the next free time / care letter.
+- Approval-requiring MCP tools are filtered out of unattended scheduled-task tool
+  definitions unless the conversation is in full-access mode.
 - Every free session stores a compact per-assistant activity digest (tool names, short
   arguments/results, note results). "Ta的来信" injects it into the letter prompt as
   optional background; whether the letter mentions it is the model's decision.
@@ -76,7 +91,9 @@ at `v6.5.0` (GitHub only allows one fork of the Kelivo network per account, and
 - Schema 10 is not readable by Kelivo 1.3.10; the Kelivo-target export is kept for the
   existing backup code but schema-10 archives are not promised to import into Kelivo.
 - Free time does not run while the app is closed; it runs on the next foreground resume.
-  Only proactive care (letters) uses Android's exact-alarm/foreground-service path.
+  Self-scheduled tasks use Cuplivo's existing scheduled-task alarm path and can execute
+  after free time has ended. Proactive care keeps its native alarm/foreground-service
+  path.
 - iOS/desktop are not part of this fork's test target; only Android is targeted.
 - The plugin system is left untouched; the core memory/thoughts/free-time features are
   native Dart because plugins have no prompt injection, background scheduler, or access

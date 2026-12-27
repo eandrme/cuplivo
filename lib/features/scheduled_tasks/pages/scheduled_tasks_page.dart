@@ -634,6 +634,9 @@ class _ScheduledTasksPageState extends State<ScheduledTasksPage>
               detail: _taskDetail(task, l),
               preparationLabel: _preparationLabel(task, l),
               preparationDetail: _preparationDetail(task, l),
+              originLabel: task.origin == ScheduledTaskOrigin.assistant
+                  ? '由助手安排'
+                  : null,
               enabled: task.enabled,
               running: task.running,
               onTap: () => _details(task),

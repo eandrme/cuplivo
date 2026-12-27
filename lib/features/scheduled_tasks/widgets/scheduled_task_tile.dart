@@ -20,10 +20,11 @@ class ScheduledTaskTile extends StatelessWidget {
     this.running = false,
     this.preparationLabel,
     this.preparationDetail,
+    this.originLabel,
   });
   final String name, time, repeat, detail;
   final bool enabled, running;
-  final String? preparationLabel, preparationDetail;
+  final String? preparationLabel, preparationDetail, originLabel;
   final ValueChanged<bool> onChanged;
   final VoidCallback onTap;
 
@@ -76,6 +77,14 @@ class ScheduledTaskTile extends StatelessWidget {
                                 color: cs.onSurface.withValues(alpha: .55),
                               ),
                             ),
+                            if (originLabel != null)
+                              Text(
+                                originLabel!,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: cs.primary,
+                                ),
+                              ),
                           ],
                         ),
                         if (preparationLabel != null) ...[

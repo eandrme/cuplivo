@@ -4248,6 +4248,7 @@ class ChatService extends ChangeNotifier {
     String? temporaryAfterGroupId,
     UiContextSubmission? uiContext,
     String? senderId,
+    Map<String, dynamic> extras = const {},
   }) => _serializeConversationPublication(conversationId, () async {
     if (!_initialized) await init();
 
@@ -4276,6 +4277,7 @@ class ChatService extends ChangeNotifier {
       content: parts == null ? content : null,
       parts: parts,
       quotes: quotes,
+      extras: extras,
       senderId: senderId,
       conversationId: conversationId,
       modelId: modelId,
@@ -4372,6 +4374,7 @@ class ChatService extends ChangeNotifier {
     required String providerId,
     DraftSubmission? draftSubmission,
     UiContextSubmission? uiContext,
+    Map<String, dynamic> extras = const {},
   }) => _serializeConversationPublication(conversationId, () async {
     if (!_initialized) await init();
     if (isTemporaryConversation(conversationId)) {
@@ -4389,6 +4392,7 @@ class ChatService extends ChangeNotifier {
       role: 'user',
       parts: userParts,
       quotes: quotes,
+      extras: extras,
       conversationId: conversationId,
     );
     final assistantMessage = ChatMessage(
@@ -4398,6 +4402,7 @@ class ChatService extends ChangeNotifier {
       modelId: modelId,
       providerId: providerId,
       isStreaming: true,
+      extras: extras,
     );
     final result = await _repo.beginSendGeneration(
       conversation: conversation,

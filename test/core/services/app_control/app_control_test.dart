@@ -1,4 +1,5 @@
 import 'package:Cuplivo/core/services/api/stream/sse_event.dart';
+import 'package:Cuplivo/core/models/scheduled_task.dart';
 import 'package:Cuplivo/core/services/api/providers/google/google_decoder.dart';
 import 'package:Cuplivo/core/services/api/chat_api_service.dart'
     show ClientToolRound, emitToolCall;
@@ -928,6 +929,10 @@ void main() {
       final added = await pending;
       expect(data(added)['status'], 'done', reason: added.content);
       expect(ScheduledTasksService.instance.tasks.single.timeLabel, '09:15');
+      expect(
+        ScheduledTasksService.instance.tasks.single.origin,
+        ScheduledTaskOrigin.assistant,
+      );
       await undo(added);
       expect(ScheduledTasksService.instance.tasks, isEmpty);
     },

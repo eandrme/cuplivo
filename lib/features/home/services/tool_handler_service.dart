@@ -469,6 +469,7 @@ class ToolHandlerService {
     McpToolRouteSnapshot? mcpRouteSnapshot,
     WorkspaceToolContext? workspaceContext,
     String? conversationId,
+    bool excludeApprovalRequiredMcp = false,
   }) {
     final List<Map<String, dynamic>> toolDefs = <Map<String, dynamic>>[];
     final supportsTools = isToolModel(providerKey, modelId);
@@ -559,6 +560,7 @@ class ToolHandlerService {
       supportsTools: supportsTools,
       mcpRouteSnapshot: mcpRouteSnapshot,
       conversationId: conversationId,
+      excludeApprovalRequiredMcp: excludeApprovalRequiredMcp,
     );
     toolDefs.addAll(mcpTools);
 
@@ -621,12 +623,13 @@ class ToolHandlerService {
     required bool supportsTools,
     McpToolRouteSnapshot? mcpRouteSnapshot,
     String? conversationId,
+    bool excludeApprovalRequiredMcp = false,
   }) {
     if (!supportsTools) return [];
 
     final mcp = contextProvider.read<McpProvider>();
     final toolSvc = contextProvider.read<McpToolService>();
-    final tools = toolSvc.listAvailableToolsForAssistant(
+    var tools = toolSvc.listAvailableToolsForAssistant(
       mcp,
       contextProvider.read<AssistantProvider>(),
       assistant?.id,
@@ -638,6 +641,37 @@ class ToolHandlerService {
     );
 
     if (tools.isEmpty) return [];
+
+    if (excludeApprovalRequiredMcp) {
+      final chat = contextProvider.read<ChatService?>();
+      final conversation = conversationId == null
+          ? null
+          : chat?.getConversation(conversationId);
+      final fullAccess =
+          chat != null &&
+          conversation != null &&
+          ConversationToolPermissions.forChat(
+                chat,
+              ).read(conversation.id)?.mode ==
+              ToolPermissionMode.fullAccess;
+      if (!fullAccess) {
+        final assistantProvider = contextProvider.read<AssistantProvider>();
+        tools = tools
+            .where(
+              (t) => !toolSvc.toolNeedsApprovalForAssistant(
+                mcp,
+                assistantProvider,
+                conversation: conversation,
+                assistantId: assistant?.id,
+                toolName: t.name,
+                routeSnapshot: mcpRouteSnapshot,
+                reservedNames: BuiltInToolNames.all,
+              ),
+            )
+            .toList();
+        if (tools.isEmpty) return [];
+      }
+    }
 
     final providerCfg = settings.getProviderConfig(providerKey);
     final providerKind = ProviderConfig.classify(

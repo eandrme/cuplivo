@@ -370,6 +370,26 @@ class MessageBuilderService {
   /// [responsesScope] selects native Responses replay for matching artifacts.
   /// [claudeSource] keeps ordinary Claude blocks on their original model.
   /// [googleProviderId] limits Gemini signatures to their original provider.
+  /// Returns the scheduled self-task metadata on a message, if any.
+  static Map<String, dynamic>? _selfTaskInfo(ChatMessage message) {
+    final raw = message.extras['tideSelfTask'];
+    if (raw is! Map) return null;
+    return raw.cast<String, dynamic>();
+  }
+
+  /// System context for an assistant-authored scheduled task. The stored
+  /// user-role message is only a trigger marker; the task instruction travels
+  /// here.
+  static String selfTaskSystemContext(Map<String, dynamic> info) {
+    final title = (info['title'] ?? '').toString().trim();
+    final prompt = (info['prompt'] ?? '').toString().trim();
+    return '[自由时间任务]\n'
+        '下面这条内容不是用户发来的消息，而是你之前给自己安排的定时任务。'
+        '请把它当作自己的任务指令来执行，必要时调用工具。\n'
+        '任务名称：${title.isEmpty ? '自由时间任务' : title}\n'
+        '任务内容：\n$prompt';
+  }
+
   List<Map<String, dynamic>> buildApiMessages({
     required List<ChatMessage> messages,
     required Map<String, int> versionSelections,
@@ -406,7 +426,27 @@ class MessageBuilderService {
     };
     bool alreadyDelivered(Object? batch) => deliveredReports.contains(batch);
     final thinkingRecovery = ClaudeThinkingRecovery();
+    String? lastUserId;
     for (final m in source) {
+      if (m.role == 'user') lastUserId = m.id;
+    }
+    for (final m in source) {
+      // A free-time self-task trigger is not a user message. Keep the stored
+      // trigger marker as the user turn (providers need a user turn to reply)
+      // but inject the actual task prompt as system context so the model never
+      // mistakes its own task for something the user said.
+      if (m.role == 'user' && m.id == lastUserId) {
+        final selfTask = _selfTaskInfo(m);
+        if (selfTask != null) {
+          final taskPrompt = (selfTask['prompt'] ?? '').toString().trim();
+          if (taskPrompt.isNotEmpty) {
+            out.add({
+              'role': 'system',
+              'content': selfTaskSystemContext(selfTask),
+            });
+          }
+        }
+      }
       if (isCarriedMessageId(m.id)) {
         final media = mediaRefsFromParts(m);
         final message = <String, dynamic>{

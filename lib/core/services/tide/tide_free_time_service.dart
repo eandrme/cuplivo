@@ -9,7 +9,6 @@ import '../../models/thought_entry.dart';
 import '../../providers/assistant_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../../features/home/utils/model_display_helper.dart';
-import '../../../utils/mcp_structured_image.dart';
 import '../../../utils/utf16_safe_cut.dart';
 import '../api/chat_api_service.dart';
 import '../api/reasoning/reasoning_selection.dart';
@@ -45,29 +44,24 @@ typedef TideFreeTimeTextSend =
       String? conversationId,
     });
 
-/// Tools borrowed from the normal chat tool stack (currently MCP) for one
-/// free-time session. HomeViewModel builds this without exposing BuildContext
-/// to the service.
-class TideExternalTools {
-  const TideExternalTools({
-    required this.definitions,
-    required this.names,
-    required this.handler,
-  });
-
-  final List<Map<String, dynamic>> definitions;
-  final Set<String> names;
-  final ToolCallHandler handler;
-}
-
-typedef TideExternalToolsBuilder =
-    Future<TideExternalTools?> Function({
+/// Creates a one-shot scheduled task for an assistant-authored free-time
+/// instruction. Implemented by HomeViewModel through ScheduledTasksService so
+/// the service itself stays testable and never mutates native alarm state in
+/// unit tests.
+typedef TideSelfTaskScheduler =
+    Future<({String id, DateTime at})> Function({
       required Assistant assistant,
       required Conversation conversation,
-      required String providerKey,
-      required String modelId,
-      required ProviderConfig config,
+      required String title,
+      required String instruction,
+      required Duration delay,
     });
+
+/// Set by the live HomeViewModel so the Thoughts page can trigger an immediate
+/// debug run without depending on HomeViewModel's provider tree.
+abstract final class TideFreeTimeTrigger {
+  static Future<TideFreeTimeResult?> Function()? runNow;
+}
 
 typedef TideProactiveMessageSender =
     Future<void> Function({
@@ -88,6 +82,7 @@ class TideFreeTimeResult {
     required this.wokeAt,
     this.error,
     this.sentProactive = false,
+    this.scheduledTasks = 0,
     this.thoughtsMerged = 0,
     this.thoughtsSkipped = 0,
   });
@@ -101,6 +96,7 @@ class TideFreeTimeResult {
   final DateTime? wokeAt;
   final String? error;
   final bool sentProactive;
+  final int scheduledTasks;
   final int thoughtsMerged;
   final int thoughtsSkipped;
 
@@ -109,7 +105,8 @@ class TideFreeTimeResult {
       thoughtsWritten > 0 ||
       thoughtsMerged > 0 ||
       reviewed > 0 ||
-      sentProactive;
+      sentProactive ||
+      scheduledTasks > 0;
 }
 
 class _TideFreeStop implements Exception {
@@ -118,11 +115,10 @@ class _TideFreeStop implements Exception {
 }
 
 /// App-local free time: one bounded tool loop per idle period or due self-wake.
-/// It can review thoughts, write self memories and new thoughts, choose the
-/// next pocket, use enabled MCP tools, explicitly send one proactive message
-/// (quiet hours blocked) and schedule its own next wake. This is the
-/// mobile-friendly replacement for Tide's backend FREE state machine (no A/W/C
-/// triggers, no 30-minute worker).
+/// It reviews thoughts, writes self memories and new thoughts, chooses the
+/// next pocket, can send one proactive message (quiet hours blocked), schedule
+/// its own next wake and create one-shot self tasks. MCP work runs through
+/// those scheduled tasks' normal chat tool stack, not directly here.
 class TideFreeTimeService {
   TideFreeTimeService({
     required this.chatService,
@@ -135,15 +131,15 @@ class TideFreeTimeService {
     required this.userNickname,
     TideFreeTimeSend? sender,
     TideFreeTimeTextSend? textSender,
-    this.externalToolsBuilder,
+    this.selfTaskScheduler,
     this.proactiveSender,
     DateTime Function()? clock,
   }) : _sender = sender ?? _defaultSend,
        _textSender = textSender ?? _defaultTextSend,
        _clock = clock ?? DateTime.now;
 
-  /// Names owned by the Tide runner. An MCP tool with one of these names is
-  /// skipped so a server can never shadow a local tool.
+  /// Names owned by the Tide runner. Tool definitions outside this set are
+  /// never part of a free-time session anymore.
   static const Set<String> localToolNames = {
     'thoughts',
     'review_thought',
@@ -151,6 +147,7 @@ class TideFreeTimeService {
     'write_note',
     'schedule_wake',
     'send_proactive',
+    'schedule_self_task',
   };
 
   static const Duration idleAfter = Duration(minutes: 30);
@@ -159,6 +156,11 @@ class TideFreeTimeService {
   static const Duration maxWallClock = Duration(minutes: 10);
   static const int maxNoteMemories = 10;
   static const int maxNoteThoughts = 2;
+  static const int minSelfTaskDelayMinutes = 5;
+  static const int maxSelfTaskDelayMinutes = 24 * 60;
+  static const int maxPendingSelfTasks = 3;
+  static const int maxSelfTaskTitleLength = 100;
+  static const int maxSelfTaskInstructionLength = 2000;
 
   final ChatService chatService;
   final SettingsProvider settings;
@@ -170,7 +172,7 @@ class TideFreeTimeService {
   final String Function() userNickname;
   final TideFreeTimeSend _sender;
   final TideFreeTimeTextSend _textSender;
-  final TideExternalToolsBuilder? externalToolsBuilder;
+  final TideSelfTaskScheduler? selfTaskScheduler;
   final TideProactiveMessageSender? proactiveSender;
   final DateTime Function() _clock;
 
@@ -247,7 +249,7 @@ class TideFreeTimeService {
   /// Eligibility reuses care's owner rule: a non-group, non-temporary
   /// conversation whose fixed assistant still exists. Only one session runs
   /// per idle period; after it finishes, the idle clock restarts from now.
-  Future<TideFreeTimeResult?> maybeRun() async {
+  Future<TideFreeTimeResult?> maybeRun({bool force = false}) async {
     if (_running) return null;
     _running = true;
     try {
@@ -270,36 +272,38 @@ class TideFreeTimeService {
       final today = _localDate(now);
       final stats = await state.readFreeStats();
       final countToday = stats.date == today ? stats.count : 0;
-      if (countToday >= dailyMax) return null;
+      if (!force && countToday >= dailyMax) return null;
 
       final lastActivity = all
           .map((c) => c.updatedAt.toUtc())
           .reduce((a, b) => a.isAfter(b) ? a : b);
       final lastFree = await state.readLastFreeAt();
 
-      // Self-wake wins over idle. A short "user is active" guard keeps a
-      // due wake from firing in the middle of an active exchange.
-      for (final conversation in eligibleConversations) {
-        final assistant = assistantById[conversation.assistantId!]!;
-        final wake = await state.readWake(assistant.id);
-        final wakeAt = wake.at;
-        if (wakeAt == null || wakeAt.isAfter(now)) continue;
-        if (now.difference(lastActivity) < const Duration(minutes: 2)) {
+      if (!force) {
+        // Self-wake wins over idle. A short "user is active" guard keeps a
+        // due wake from firing in the middle of an active exchange.
+        for (final conversation in eligibleConversations) {
+          final assistant = assistantById[conversation.assistantId!]!;
+          final wake = await state.readWake(assistant.id);
+          final wakeAt = wake.at;
+          if (wakeAt == null || wakeAt.isAfter(now)) continue;
+          if (now.difference(lastActivity) < const Duration(minutes: 2)) {
+            return null;
+          }
+          await state.clearWake(assistant.id);
+          return await _runAndCount(
+            conversation: conversation,
+            assistant: assistant,
+            wakeReason: wake.reason,
+            today: today,
+            countToday: countToday,
+          );
+        }
+
+        if (now.difference(lastActivity) < idleAfter) return null;
+        if (lastFree != null && now.difference(lastFree) < idleAfter) {
           return null;
         }
-        await state.clearWake(assistant.id);
-        return await _runAndCount(
-          conversation: conversation,
-          assistant: assistant,
-          wakeReason: wake.reason,
-          today: today,
-          countToday: countToday,
-        );
-      }
-
-      if (now.difference(lastActivity) < idleAfter) return null;
-      if (lastFree != null && now.difference(lastFree) < idleAfter) {
-        return null;
       }
       final conversation = eligibleConversations.first;
       return await _runAndCount(
@@ -308,6 +312,7 @@ class TideFreeTimeService {
         wakeReason: null,
         today: today,
         countToday: countToday,
+        count: !force,
       );
     } catch (error, stack) {
       debugPrint('[TideFree] maybeRun failed: $error\n$stack');
@@ -323,6 +328,7 @@ class TideFreeTimeService {
     required String? wakeReason,
     required String today,
     required int countToday,
+    bool count = true,
   }) async {
     final now = _clock().toUtc();
     TideFreeTimeResult result;
@@ -334,10 +340,12 @@ class TideFreeTimeService {
         now: now,
       );
     } finally {
-      // Count attempts, including failures, so a broken provider cannot spin
-      // the daily counter forever.
-      await state.writeFreeStats(today, countToday + 1);
-      await state.writeLastFreeAt(now);
+      if (count) {
+        // Count attempts, including failures, so a broken provider cannot spin
+        // the daily counter forever.
+        await state.writeFreeStats(today, countToday + 1);
+        await state.writeLastFreeAt(now);
+      }
     }
     return result;
   }
@@ -360,24 +368,6 @@ class TideFreeTimeService {
     }
     final config = settings.getProviderConfig(providerKey);
 
-    final builder = externalToolsBuilder;
-    TideExternalTools? externalTools;
-    if (builder != null) {
-      try {
-        externalTools = await builder(
-          assistant: assistant,
-          conversation: conversation,
-          providerKey: providerKey,
-          modelId: modelId,
-          config: config,
-        ).timeout(const Duration(seconds: 20));
-      } catch (e) {
-        debugPrint('[TideFree] external tools unavailable: $e');
-      }
-    }
-    final hasExternalTools =
-        externalTools != null && externalTools.definitions.isNotEmpty;
-
     // Pocket: ensure, inject, then mark as seen before the request; the model
     // may choose the next pocket during the session.
     final pocket = await thoughts.ensurePocket(assistant.id);
@@ -387,7 +377,6 @@ class TideFreeTimeService {
       pocket: pocket,
       wakeReason: wakeReason,
       now: now,
-      hasExternalTools: hasExternalTools,
     );
     await thoughts.consumePocket(assistant.id);
 
@@ -399,6 +388,7 @@ class TideFreeTimeService {
     var thoughtsSkipped = 0;
     var reviewed = 0;
     var sentProactive = false;
+    var scheduledTasks = 0;
     DateTime? wokeAt;
     final started = _clock();
     final assistantId = assistant.id;
@@ -557,6 +547,52 @@ class TideFreeTimeService {
           } catch (e) {
             return jsonEncode({'ok': false, 'error': '发送失败：$e'});
           }
+        case 'schedule_self_task':
+          final scheduler = selfTaskScheduler;
+          if (scheduler == null) {
+            return jsonEncode({'ok': false, 'error': '自排任务当前不可用'});
+          }
+          final delayMinutes = (args['delay_minutes'] as num?)?.toInt() ?? 0;
+          if (delayMinutes < minSelfTaskDelayMinutes ||
+              delayMinutes > maxSelfTaskDelayMinutes) {
+            return jsonEncode({
+              'ok': false,
+              'error':
+                  'delay_minutes 需在 $minSelfTaskDelayMinutes–$maxSelfTaskDelayMinutes 之间',
+            });
+          }
+          final title = _clipText(
+            args['title']?.toString() ?? '',
+            maxSelfTaskTitleLength,
+          );
+          if (title.isEmpty) {
+            return jsonEncode({'ok': false, 'error': 'title 不能为空'});
+          }
+          final instructionRaw = (args['instruction']?.toString() ?? '').trim();
+          if (instructionRaw.isEmpty) {
+            return jsonEncode({'ok': false, 'error': 'instruction 不能为空'});
+          }
+          final instruction =
+              instructionRaw.length > maxSelfTaskInstructionLength
+              ? instructionRaw.substring(0, maxSelfTaskInstructionLength)
+              : instructionRaw;
+          try {
+            final booked = await scheduler(
+              assistant: assistant,
+              conversation: conversation,
+              title: title,
+              instruction: instruction,
+              delay: Duration(minutes: delayMinutes),
+            );
+            scheduledTasks++;
+            return jsonEncode({
+              'ok': true,
+              'task_id': booked.id,
+              'run_at': booked.at.toIso8601String(),
+            });
+          } catch (e) {
+            return jsonEncode({'ok': false, 'error': '排任务失败：$e'});
+          }
         default:
           return jsonEncode({'ok': false, 'error': '未知工具：$name'});
       }
@@ -573,18 +609,7 @@ class TideFreeTimeService {
         throw const _TideFreeStop('budget');
       }
       try {
-        Object? result;
-        if (externalTools != null &&
-            !localToolNames.contains(name) &&
-            externalTools.names.contains(name)) {
-          result = await externalTools.handler(
-            name,
-            args,
-            toolCallId: toolCallId,
-          );
-        } else {
-          result = await handleLocalTool(name, args);
-        }
+        final result = await handleLocalTool(name, args);
         activity.add(_activityLine(name, args, result));
         return result;
       } on _TideFreeStop {
@@ -607,7 +632,7 @@ class TideFreeTimeService {
         config: config,
         modelId: modelId,
         messages: messages,
-        tools: [..._toolDefinitions(), ...?externalTools?.definitions],
+        tools: _toolDefinitions(),
         onToolCall: onToolCall,
         assistant: assistant,
         settings: settings,
@@ -635,6 +660,25 @@ class TideFreeTimeService {
       debugPrint('[TideFree] digest save failed: $e');
     }
 
+    try {
+      await state.writeLastFreeRun(assistant.id, {
+        'assistantId': assistant.id,
+        'conversationId': conversation.id,
+        'tools': localToolNames.toList()..sort(),
+        'toolCalls': toolCalls,
+        'memories': memoriesWritten,
+        'thoughts': thoughtsWritten,
+        'thoughtsMerged': thoughtsMerged,
+        'thoughtsSkipped': thoughtsSkipped,
+        'reviewed': reviewed,
+        'sentProactive': sentProactive,
+        'scheduledTasks': scheduledTasks,
+        if (error != null) 'error': error,
+      });
+    } catch (e) {
+      debugPrint('[TideFree] last-run save failed: $e');
+    }
+
     return TideFreeTimeResult(
       assistantId: assistant.id,
       conversationId: conversation.id,
@@ -647,6 +691,7 @@ class TideFreeTimeService {
       wokeAt: wokeAt,
       error: error,
       sentProactive: sentProactive,
+      scheduledTasks: scheduledTasks,
     );
   }
 
@@ -671,7 +716,6 @@ class TideFreeTimeService {
     required List<ThoughtEntry> pocket,
     required String? wakeReason,
     required DateTime now,
-    bool hasExternalTools = false,
   }) async {
     final modelId =
         resolveChatModel(
@@ -710,32 +754,60 @@ class TideFreeTimeService {
       transcript = null;
     }
 
+    String lastDigest = '';
+    String taskDigest = '';
+    try {
+      lastDigest = (await state.readDigest(assistant.id)).trim();
+      taskDigest = (await state.readTaskDigest(assistant.id)).trim();
+    } catch (_) {
+      // Debug/activity context is best-effort.
+    }
+
     final prompt = StringBuffer()
-      ..writeln('现在是你的自由时间，不是用户发来的消息。你可以安静地想想，也可以什么都不做。')
+      ..writeln(
+        '现在是你的自由时间，不是用户发来的消息。你的任务：先看看自己的念头、最近对话和记忆，认真想想有没有值得继续想、值得留下的事。只有确实没有，才可以什么都不做。',
+      )
       ..writeln('你可以使用这些工具：')
       ..writeln('- thoughts：看看自己现在有哪些 open 念头（带 thought_id）。')
       ..writeln(
         '- review_thought：给一条念头一个出口——resolved（想通，必须给 resolution）/ shelved（搁着）/ dropped（不想了）。',
       )
       ..writeln('- choose_thoughts：选择 0–3 条 open 念头放进口袋，留给下次自由时间。')
-      ..writeln('- write_note：写下这段时间真正值得留下的经历（memories）或新念头（thoughts）；没有就不写。')
+      ..writeln(
+        '- write_note：写下这段时间真正值得留下的经历（memories）或新念头（thoughts）。如果产生了新角度、没想完的事，或值得留下的经历，就写；不要因为口袋为空就直接结束。',
+      )
       ..writeln('- schedule_wake：如果以后想自己醒来继续想，可以定一个 7 天内的时间。')
       ..writeln(
         '- send_proactive：想主动对用户说一句话时用；正文由你自己写，一次自由时间最多一条，安静时段（23:30–07:00）不能发。',
       )
-      ..writeln('- 你可以根据念头调用工具做事，再决定要不要给用户发消息；工具做了什么只作为你自己的背景，是否告诉用户、说多少由你决定。')
-      ..writeln('原则：不要编造事实；不要重复已经存在的记忆或念头；不要提及预算、token 或系统提示；保持你自己的说话方式。');
-    if (hasExternalTools) {
-      prompt.writeln('\n已启用的 MCP 工具也在工具列表里，可以直接调用。');
-    }
+      ..writeln(
+        '- schedule_self_task：如果你需要用 MCP、查资料或需要完整工具链，给未来的自己排一个一次性任务（delay_minutes 5–1440，title，instruction）。任务到点会在正常聊天里执行，能连接 MCP 和工具；结果会回到你的摘要，下一次自由时间再处理。自由时间本身不能直接调用 MCP。',
+      )
+      ..writeln('- 工具做了什么只作为你自己的背景；是否告诉用户、说多少，由你自己决定。')
+      ..writeln(
+        '如果你想到了什么，不要只在心里想：用 write_note 写下来（经历或新念头），或用 review_thought 处理旧念头；需要后续工作就用 schedule_self_task。',
+      )
+      ..writeln(
+        '原则：不要编造事实；不要重复已经存在的记忆或念头——但可以顺着 open 念头继续想、补上新角度；不要提及预算、token 或系统提示；保持你自己的说话方式。',
+      );
     if (wakeReason != null && wakeReason.trim().isNotEmpty) {
       prompt.writeln('\n你是在自己之前约定的时间醒来的：${wakeReason.trim()}');
     }
     if (pocket.isNotEmpty) {
-      prompt.writeln('\n[口袋] 这次带在身边的念头：');
+      prompt.writeln('\n[口袋] 这次带在身边的念头（从这里出发继续想）：');
       for (final t in pocket) {
         prompt.writeln('- ${t.id} ${t.content}');
       }
+    } else {
+      prompt.writeln(
+        '\n[口袋] 这次口袋是空的。口袋为空不代表不用想：先看 thoughts / 最近对话 / 记忆，继续思考；不要因为口袋空就结束。',
+      );
+    }
+    if (lastDigest.isNotEmpty) {
+      prompt.writeln('\n[你上次自由时间的活动]\n$lastDigest');
+    }
+    if (taskDigest.isNotEmpty) {
+      prompt.writeln('\n[最近自排任务的结果]\n$taskDigest');
     }
     if (transcript != null && transcript.trim().isNotEmpty) {
       prompt.writeln('\n[最近对话]\n$transcript');
@@ -901,6 +973,26 @@ class TideFreeTimeService {
             },
           },
           'required': ['text'],
+        },
+      },
+    },
+    {
+      'type': 'function',
+      'function': {
+        'name': 'schedule_self_task',
+        'description':
+            '给未来的自己排一个一次性定时任务。用于需要 MCP、查资料或完整工具链的事；到点会在正常聊天里执行并能调用 MCP/工具，结果回到你的摘要。free time 不能直接调用 MCP。delay_minutes 5–1440。',
+        'parameters': {
+          'type': 'object',
+          'properties': {
+            'delay_minutes': {'type': 'integer', 'minimum': 5, 'maximum': 1440},
+            'title': {'type': 'string', 'description': '任务标题，简短，最多 100 字。'},
+            'instruction': {
+              'type': 'string',
+              'description': '给未来自己的任务指令，要自包含，最多 2000 字。',
+            },
+          },
+          'required': ['delay_minutes', 'title', 'instruction'],
         },
       },
     },
@@ -1200,11 +1292,7 @@ class TideFreeTimeService {
     Object? result,
   ) {
     final arg = _digestText(jsonEncode(args), 100);
-    final resultText = result is String
-        ? result
-        : result is McpToolResult
-        ? result.markdown
-        : (result?.toString() ?? '');
+    final resultText = result is String ? result : (result?.toString() ?? '');
     final res = _digestText(resultText, 240);
     return '- $name($arg) → $res';
   }

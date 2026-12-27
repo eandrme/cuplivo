@@ -23,6 +23,12 @@ class ChatInputData {
   final DraftSubmission? draftSubmission;
   final UiContextAttachment? uiContext;
 
+  /// Schema-less extras stored on the user and assistant message rows. Used
+  /// by self-scheduled free-time tasks to mark their trigger/result so the UI
+  /// can collapse them and the model builder can treat the task content as a
+  /// self-instruction rather than a user turn.
+  final Map<String, dynamic> messageExtras;
+
   const ChatInputData({
     required this.text,
     this.subagentReport,
@@ -31,6 +37,7 @@ class ChatInputData {
     this.documents = const [],
     this.draftSubmission,
     this.uiContext,
+    this.messageExtras = const {},
   });
 
   String quotedText(String Function(int) quoteMarker) =>

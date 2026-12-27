@@ -122,4 +122,27 @@ void main() {
       );
     },
   );
+
+  test('assistant-authored task origin survives JSON and state updates', () {
+    const task = ScheduledTask(
+      id: 'self',
+      name: 'Self task',
+      prompt: 'Use MCP',
+      assistantId: 'a',
+      hour: 8,
+      minute: 0,
+      origin: ScheduledTaskOrigin.assistant,
+    );
+    expect(task.toJson()['origin'], 'assistant');
+    final decoded = ScheduledTask.fromJson(
+      jsonDecode(jsonEncode(task.toJson())) as Map<String, dynamic>,
+    );
+    expect(decoded.origin, ScheduledTaskOrigin.assistant);
+    expect(
+      decoded.withState(nextRunAt: null, runs: const []).origin,
+      ScheduledTaskOrigin.assistant,
+    );
+    final legacy = Map<String, dynamic>.from(task.toJson())..remove('origin');
+    expect(ScheduledTask.fromJson(legacy).origin, ScheduledTaskOrigin.user);
+  });
 }

@@ -8,6 +8,7 @@ import '../../../core/providers/assistant_provider.dart';
 import '../../../core/providers/memory_provider_v2.dart';
 import '../../../core/services/thoughts/thought_repository.dart';
 import '../../../core/services/thoughts/tide_state_store.dart';
+import '../../../core/services/tide/tide_free_time_service.dart';
 
 /// Tide's thoughts page: per-assistant open thoughts, archive and pocket.
 ///
@@ -28,6 +29,9 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
   List<MemoryEntry> _selfMemories = const [];
   bool _freeEnabled = true;
   bool _loading = true;
+  bool _runningNow = false;
+  Map<String, dynamic> _lastRun = const {};
+  String _taskDigest = '';
 
   @override
   void initState() {
@@ -54,13 +58,18 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
         _archive = const [];
         _pocket = const [];
         _selfMemories = const [];
+        _lastRun = const {};
+        _taskDigest = '';
         _loading = false;
       });
       return;
     }
     final repo = context.read<ThoughtRepository>();
     final memoryRepository = context.read<MemoryProviderV2>().repository;
-    final freeEnabled = await context.read<TideStateStore>().readFreeEnabled();
+    final state = context.read<TideStateStore>();
+    final freeEnabled = await state.readFreeEnabled();
+    final lastRun = await state.readLastFreeRun(assistantId);
+    final taskDigest = await state.readTaskDigest(assistantId);
     try {
       final open = await repo.openForAssistant(assistantId);
       final all = await repo.listForAssistant(assistantId);
@@ -84,6 +93,8 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
         _pocket = pocket;
         _selfMemories = self;
         _freeEnabled = freeEnabled;
+        _lastRun = lastRun;
+        _taskDigest = taskDigest;
         _loading = false;
       });
     } catch (e) {
@@ -92,6 +103,34 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text('读取念头失败：$e')));
+    }
+  }
+
+  Future<void> _runNow() async {
+    if (_runningNow) return;
+    final trigger = TideFreeTimeTrigger.runNow;
+    if (trigger == null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('自由时间当前没有运行中的主页面')));
+      return;
+    }
+    setState(() => _runningNow = true);
+    try {
+      final result = await trigger();
+      if (!mounted) return;
+      await _load();
+      if (!mounted) return;
+      final message = result == null
+          ? '没有可运行的自由时间（检查开关、是否已有一次在运行、是否有可用会话）'
+          : '自由时间已运行：工具 ${result.toolCalls} 次，念头 '
+                '${result.thoughtsWritten} 条，自排任务 ${result.scheduledTasks} 个'
+                '${result.error == null ? '' : '，错误：${result.error}'}';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    } finally {
+      if (mounted) setState(() => _runningNow = false);
     }
   }
 
@@ -267,6 +306,41 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
               },
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed:
+                      _assistantId != null &&
+                          _freeEnabled &&
+                          !_loading &&
+                          !_runningNow
+                      ? _runNow
+                      : null,
+                  icon: _runningNow
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.play_arrow),
+                  label: Text(_runningNow ? '自由时间运行中…' : '立即运行自由时间'),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '手动测试不计每日 3 次额度；MCP 由自排定时任务执行。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: cs.onSurface.withValues(alpha: 0.55),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          _freeDebugPanel(context),
           if (_loading)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 32),
@@ -298,6 +372,110 @@ class _ThoughtsPageState extends State<ThoughtsPage> {
               for (final m in _selfMemories) _selfMemoryCard(context, m),
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _freeDebugPanel(BuildContext context) {
+    if (_lastRun.isEmpty && _taskDigest.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final cs = Theme.of(context).colorScheme;
+    final tools = _lastRun['tools'];
+    final atRaw = _lastRun['at']?.toString() ?? '';
+    final at = DateTime.tryParse(atRaw);
+    String fmt(DateTime d) {
+      String two(int v) => v.toString().padLeft(2, '0');
+      return '${d.year}-${two(d.month)}-${two(d.day)} '
+          '${two(d.hour)}:${two(d.minute)}';
+    }
+
+    final atLabel = at == null ? atRaw : fmt(at.toLocal());
+    final toolLabel = tools is List
+        ? tools.map((e) => e.toString()).join('、')
+        : '';
+    final error = _lastRun['error']?.toString() ?? '';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '最近一次自由时间',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 6),
+              if (_lastRun.isNotEmpty) ...[
+                Text(
+                  '${atLabel.isEmpty ? '' : '时间：$atLabel · '}'
+                  '工具 ${_lastRun['toolCalls'] ?? 0} 次 · '
+                  '记忆 ${_lastRun['memories'] ?? 0} · '
+                  '念头 ${_lastRun['thoughts'] ?? 0}（合并 ${_lastRun['thoughtsMerged'] ?? 0}，'
+                  '跳过 ${_lastRun['thoughtsSkipped'] ?? 0}） · '
+                  '回顾 ${_lastRun['reviewed'] ?? 0} · '
+                  '主动消息 ${(_lastRun['sentProactive'] == true) ? 1 : 0} · '
+                  '自排任务 ${_lastRun['scheduledTasks'] ?? 0}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.45,
+                    color: cs.onSurface.withValues(alpha: 0.75),
+                  ),
+                ),
+                if (toolLabel.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '工具：$toolLabel',
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.4,
+                        color: cs.onSurface.withValues(alpha: 0.6),
+                      ),
+                    ),
+                  ),
+                if (error.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '错误：$error',
+                      style: TextStyle(fontSize: 12, color: cs.error),
+                    ),
+                  ),
+              ],
+              if (_taskDigest.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '最近自排任务结果',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface.withValues(alpha: 0.75),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  _taskDigest,
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.45,
+                    color: cs.onSurface.withValues(alpha: 0.65),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }

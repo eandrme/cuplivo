@@ -202,6 +202,7 @@ class MessageGenerationService {
     bool syncWorkspaceAttachments = true,
     bool discoverWorkspaceTools = false,
     bool persistWorldBookActivation = true,
+    bool excludeApprovalRequiredMcp = false,
     void Function(int before, int after)? onWorldBookActivationPersisted,
   }) async {
     WorkspaceProvider? workspaceProvider;
@@ -441,6 +442,7 @@ class MessageGenerationService {
             mcpRouteSnapshot: mcpRouteSnapshot,
             workspaceContext: workspaceContext,
             conversationId: currentConversation?.id,
+            excludeApprovalRequiredMcp: excludeApprovalRequiredMcp,
           );
     if (currentConversation?.subagent != null) {
       messageBuilderService.appendToSystemMessage(
@@ -882,6 +884,7 @@ class MessageGenerationService {
       assistantId: assistantId,
       providerKey: providerKey,
       modelId: modelId,
+      excludeApprovalRequiredMcp: unattended,
       requiredAttachmentMessageId: requiredAttachmentMessageId,
       onWorldBookActivationPersisted: (before, after) {
         // Accept only this preparation's own write. A history edit before or
@@ -1105,6 +1108,7 @@ class MessageGenerationService {
     required String modelId,
     required String providerKey,
   }) async {
+    final extras = input.messageExtras;
     final uiContext = _uiContext(input);
     final userParts = await buildPersistedUserMessageParts(
       input,
@@ -1117,11 +1121,13 @@ class MessageGenerationService {
         parts: userParts,
         quotes: input.quotes,
         uiContext: uiContext,
+        extras: extras,
       );
       final assistantMessage = await createAssistantPlaceholder(
         conversationId: conversationId,
         modelId: modelId,
         providerKey: providerKey,
+        extras: extras,
       );
       return (
         userMessage: userMessage,
@@ -1137,6 +1143,7 @@ class MessageGenerationService {
       providerId: providerKey,
       draftSubmission: input.draftSubmission,
       uiContext: uiContext,
+      extras: extras,
     );
     return (
       userMessage: result.userMessage!,
@@ -1317,6 +1324,7 @@ class MessageGenerationService {
     String? groupId,
     int version = 0,
     String? temporaryAfterGroupId,
+    Map<String, dynamic> extras = const {},
   }) async {
     return chatService.addMessage(
       conversationId: conversationId,
@@ -1329,6 +1337,7 @@ class MessageGenerationService {
       version: version,
       selectVersion: groupId != null,
       temporaryAfterGroupId: temporaryAfterGroupId,
+      extras: extras,
     );
   }
 
